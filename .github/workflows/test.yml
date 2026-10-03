@@ -1,0 +1,83 @@
+name: E2E Tests (make test)
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: End-to-End CDC Reconciliation Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure Environment Configuration
+        run: make env
+
+      - name: Start Data Stack
+        run: make up
+
+      - name: Wait for Stack Readiness
+        run: |
+          echo "Waiting for services to become healthy..."
+          # Wait for PostgreSQL container health check (up to 60s)
+          for i in {1..30}; do
+            if docker compose ps postgres | grep -q "healthy"; then
+              echo "✓ PostgreSQL is healthy"
+              break
+            fi
+            echo "Waiting for PostgreSQL... ($i/30)"
+            sleep 2
+          done
+
+          # Wait for Lakekeeper REST catalog readiness (up to 60s)
+          for i in {1..30}; do
+            if curl -s -o /dev/null -w "%{http_code}" http://localhost:8181/management/v1/info | grep -q "200"; then
+              echo "✓ Lakekeeper REST Catalog is ready"
+              break
+            fi
+            echo "Waiting for Lakekeeper... ($i/30)"
+            sleep 2
+          done
+
+          # Wait for RisingWave query port readiness (up to 60s)
+          for i in {1..30}; do
+            if docker compose exec -T postgres psql -h risingwave -p 4566 -U root -d dev -c "SELECT 1;" >/dev/null 2>&1; then
+              echo "✓ RisingWave is ready"
+              break
+            fi
+            echo "Waiting for RisingWave... ($i/30)"
+            sleep 2
+          done
+
+      - name: Run End-to-End Tests (make test)
+        run: make test
+
+      - name: Run Iceberg Compaction Verification (make compact)
+        run: make compact
+
+      - name: Check Stack Health Status (make status)
+        run: make status
+
+      - name: Dump Container Logs on Failure
+        if: failure()
+        run: |
+          echo "=== Container Status ==="
+          docker compose ps -a
+          echo "=== Container Logs ==="
+          docker compose logs --tail=200
+
+      - name: Teardown Data Stack
+        if: always()
+        run: make down

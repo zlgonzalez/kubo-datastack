@@ -1,0 +1,6 @@
+# ==============================================================================
+# Crontab: Scheduled Iceberg Compaction Runner via RisingWave
+# ==============================================================================
+# Run hourly by default (min hour day-of-month month day-of-week command)
+0 * * * * /scripts/run_compaction.sh >> /var/log/compactor.log 2>&1
+
