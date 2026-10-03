@@ -53,9 +53,10 @@ PG_TO_RW_TYPE_MAP = {
     "bytea": "BYTEA",
 }
 
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
 def load_env_defaults():
-    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    env_file = os.path.join(root_dir, ".env")
+    env_file = os.path.join(ROOT_DIR, ".env")
     if os.path.exists(env_file):
         with open(env_file, "r") as f:
             for line in f:
@@ -96,7 +97,7 @@ def run_pg_query(sql: str) -> str:
         "psql", "-U", cfg["pg_user"], "-d", cfg["pg_db"],
         "-t", "-A", "-c", sql
     ]
-    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(cmd, cwd=ROOT_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"PostgreSQL query failed: {res.stderr.strip()}\nSQL: {sql}")
     return res.stdout.strip()
@@ -109,7 +110,7 @@ def run_rw_query(sql: str) -> str:
         "-U", cfg["rw_user"], "-d", cfg["rw_db"],
         "-t", "-A", "-c", sql
     ]
-    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(cmd, cwd=ROOT_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"RisingWave query failed: {res.stderr.strip()}\nSQL: {sql}")
     return res.stdout.strip()
@@ -294,11 +295,11 @@ def register_table(table_name: str, schema: str = "public"):
     # 2. Build RisingWave CDC Source Table DDL using shared source
     col_defs = [f"    {c['name']} {c['rw_type']}" for c in meta["columns"]]
     col_defs_str = ",\n".join(col_defs)
-    
-    rw_source_table = f"{table_name}_source"
+    rw_prefix = f"{schema}_" if schema != "public" else ""
+    rw_source_table = f"{rw_prefix}{table_name}_source"
     rw_source_sql = f"""
     CREATE TABLE IF NOT EXISTS {rw_source_table} (
-    {col_defs_str},
+{col_defs_str},
         PRIMARY KEY ({pks_str})
     ) FROM pg_cdc_source TABLE '{schema}.{table_name}';
     """
@@ -306,8 +307,8 @@ def register_table(table_name: str, schema: str = "public"):
     run_rw_query(rw_source_sql)
 
     # 3. Build RisingWave Iceberg Sink DDL
-    rw_sink_name = f"{table_name}_iceberg_sink"
-    iceberg_table_name = f"{table_name}_lakehouse"
+    rw_sink_name = f"{rw_prefix}{table_name}_iceberg_sink"
+    iceberg_table_name = f"{rw_prefix}{table_name}_lakehouse"
     rw_sink_sql = f"""
     CREATE SINK IF NOT EXISTS {rw_sink_name}
     FROM {rw_source_table}
@@ -333,60 +334,80 @@ def register_table(table_name: str, schema: str = "public"):
 
     print(f"✓ Table '{table_name}' successfully registered into CDC -> Iceberg pipeline!")
 
+def get_target_schemas(schema: str) -> List[str]:
+    if schema == "all":
+        out = run_pg_query("""
+            SELECT nspname FROM pg_namespace 
+            WHERE nspname NOT LIKE 'pg_%' 
+              AND nspname NOT IN ('information_schema', 'rw_catalog', 'lakekeeper')
+            ORDER BY nspname;
+        """)
+        return [s.strip() for s in out.splitlines() if s.strip()]
+    if "," in schema:
+        return [s.strip() for s in schema.split(",") if s.strip()]
+    return [schema]
+
 def sync_all(schema: str = "public"):
-    print(f"[*] Discovering all candidate application tables in '{schema}' schema...")
+    schemas = get_target_schemas(schema)
+    if len(schemas) > 1:
+        for s in schemas:
+            sync_all(s)
+        return
+
+    target_schema = schemas[0]
+    print(f"[*] Discovering all candidate application tables in '{target_schema}' schema...")
+    lakekeeper_exclude = ""
+    if target_schema == "public":
+        lakekeeper_exclude = """
+          AND tablename NOT IN (
+              'warehouse', 'warehouse_statistics', 'warehouse_statistics_history',
+              'table', 'table_schema', 'table_current_schema', 'table_partition_spec',
+              'table_default_partition_spec', 'table_sort_order', 'table_default_sort_order',
+              'table_snapshot', 'table_snapshot_log', 'table_metadata_log', 'table_properties',
+              'table_statistics', 'table_encryption_keys', 'table_refs', 'tabular',
+              'partition_statistics', 'generic_table', 'generic_table_properties',
+              'view', 'view_schema', 'view_version', 'view_version_log', 'view_properties',
+              'view_representation', 'current_view_metadata_version',
+              'namespace', 'project', 'role', 'role_assignment', 'role_assignment_sync',
+              'role_membership', 'role_members_sync', 'secret', 'server', 'task',
+              'task_config', 'task_log', 'users', 'idempotency_record', 'endpoint_statistics'
+          )
+        """
     list_sql = f"""
     SELECT tablename FROM pg_tables 
-    WHERE schemaname = '{schema}' 
+    WHERE schemaname = '{target_schema}' 
       AND tablename NOT LIKE 'pg_%' 
       AND tablename NOT LIKE 'sql_%'
       AND tablename NOT LIKE '_sqlx_%'
-      AND tablename NOT IN (
-          'warehouse', 'warehouse_statistics', 'warehouse_statistics_history',
-          'table', 'table_schema', 'table_current_schema', 'table_partition_spec',
-          'table_default_partition_spec', 'table_sort_order', 'table_default_sort_order',
-          'table_snapshot', 'table_snapshot_log', 'table_metadata_log', 'table_properties',
-          'table_statistics', 'table_encryption_keys', 'table_refs', 'tabular',
-          'partition_statistics', 'generic_table', 'generic_table_properties',
-          'view', 'view_schema', 'view_version', 'view_version_log', 'view_properties',
-          'view_representation', 'current_view_metadata_version',
-          'namespace', 'project', 'role', 'role_assignment', 'role_assignment_sync',
-          'role_membership', 'role_members_sync', 'secret', 'server', 'task',
-          'task_config', 'task_log', 'users', 'idempotency_record', 'endpoint_statistics'
-      )
+      {lakekeeper_exclude}
     ORDER BY tablename;
     """
     out = run_pg_query(list_sql)
     if not out:
-        print("No user tables found in PostgreSQL.")
+        print(f"No user tables found in PostgreSQL schema '{target_schema}'.")
         return
 
     tables = [t.strip() for t in out.splitlines() if t.strip()]
-    print(f"Found {len(tables)} tables: {', '.join(tables)}")
+    print(f"Found {len(tables)} tables in '{target_schema}': {', '.join(tables)}")
 
     for t in tables:
         try:
-            register_table(t, schema)
+            register_table(t, target_schema)
         except Exception as e:
-            print(f"⚠️  Skipping table '{t}': {e}")
+            print(f"⚠️  Skipping table '{target_schema}.{t}': {e}")
 
 def list_tables(schema: str = "public"):
-    print("=== Registered Pipelines Status ===")
-    pg_tables_raw = run_pg_query(f"""
-        SELECT c.relname,
-               CASE WHEN pub.prrelid IS NOT NULL THEN 'YES' ELSE 'NO' END AS in_pub
-        FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        LEFT JOIN (
-            SELECT pr.prrelid 
-            FROM pg_publication_rel pr
-            JOIN pg_publication p ON p.oid = pr.prpubid
-            WHERE p.pubname = 'pg_cdc_publication'
-        ) pub ON pub.prrelid = c.oid
-        WHERE n.nspname = '{schema}' AND c.relkind = 'r'
-          AND c.relname NOT LIKE 'pg_%'
-          AND c.relname NOT LIKE 'sql_%'
-          AND c.relname NOT LIKE '_sqlx_%'
+    schemas = get_target_schemas(schema)
+    if len(schemas) > 1:
+        for s in schemas:
+            list_tables(s)
+        return
+
+    target_schema = schemas[0]
+    print(f"\n=== Registered Pipelines Status (Schema: {target_schema}) ===")
+    lakekeeper_exclude = ""
+    if target_schema == "public":
+        lakekeeper_exclude = """
           AND c.relname NOT IN (
               'warehouse', 'warehouse_statistics', 'warehouse_statistics_history',
               'table', 'table_schema', 'table_current_schema', 'table_partition_spec',
@@ -400,6 +421,23 @@ def list_tables(schema: str = "public"):
               'role_membership', 'role_members_sync', 'secret', 'server', 'task',
               'task_config', 'task_log', 'users', 'idempotency_record', 'endpoint_statistics'
           )
+        """
+    pg_tables_raw = run_pg_query(f"""
+        SELECT c.relname,
+               CASE WHEN pub.prrelid IS NOT NULL THEN 'YES' ELSE 'NO' END AS in_pub
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN (
+            SELECT pr.prrelid 
+            FROM pg_publication_rel pr
+            JOIN pg_publication p ON p.oid = pr.prpubid
+            WHERE p.pubname = 'pg_cdc_publication'
+        ) pub ON pub.prrelid = c.oid
+        WHERE n.nspname = '{target_schema}' AND c.relkind = 'r'
+          AND c.relname NOT LIKE 'pg_%'
+          AND c.relname NOT LIKE 'sql_%'
+          AND c.relname NOT LIKE '_sqlx_%'
+          {lakekeeper_exclude}
         ORDER BY c.relname;
     """)
     
@@ -409,22 +447,25 @@ def list_tables(schema: str = "public"):
     rw_tables = set(t.strip() for t in rw_tables_raw.splitlines() if t.strip())
     rw_sinks = set(s.strip() for s in rw_sinks_raw.splitlines() if s.strip())
 
-    print(f"{'Table Name':<20} | {'In Publication':<15} | {'RW Source Table':<20} | {'RW Iceberg Sink':<20}")
-    print("-" * 82)
+    print(f"{'Table Name':<28} | {'In Publication':<15} | {'RW Source Table':<28} | {'RW Iceberg Sink':<28}")
+    print("-" * 105)
     for line in pg_tables_raw.splitlines():
         if not line.strip():
             continue
         tbl, in_pub = line.split("|")
-        src_name = f"{tbl}_source"
-        sink_name = f"{tbl}_iceberg_sink"
-        has_src = "YES" if src_name in rw_tables else "NO"
-        has_sink = "YES" if sink_name in rw_sinks else "NO"
-        print(f"{tbl:<20} | {in_pub:<15} | {has_src:<20} | {has_sink:<20}")
+        rw_prefix = f"{target_schema}_" if target_schema != "public" else ""
+        src_name = f"{rw_prefix}{tbl}_source"
+        sink_name = f"{rw_prefix}{tbl}_iceberg_sink"
+        has_src = "YES" if (src_name in rw_tables or f"{tbl}_source" in rw_tables) else "NO"
+        has_sink = "YES" if (sink_name in rw_sinks or f"{tbl}_iceberg_sink" in rw_sinks) else "NO"
+        qualified_name = f"{target_schema}.{tbl}"
+        print(f"{qualified_name:<28} | {in_pub:<15} | {src_name:<28} | {sink_name:<28}")
 
 def drop_table(table_name: str, schema: str = "public"):
-    print(f"[*] Deregistering table '{table_name}' from pipeline...")
-    rw_sink_name = f"{table_name}_iceberg_sink"
-    rw_source_table = f"{table_name}_source"
+    print(f"[*] Deregistering table '{schema}.{table_name}' from pipeline...")
+    rw_prefix = f"{schema}_" if schema != "public" else ""
+    rw_sink_name = f"{rw_prefix}{table_name}_iceberg_sink"
+    rw_source_table = f"{rw_prefix}{table_name}_source"
 
     try:
         run_rw_query(f"DROP SINK IF EXISTS {rw_sink_name};")
