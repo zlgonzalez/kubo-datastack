@@ -37,14 +37,15 @@ query_risingwave() {
         psql -h risingwave -p 4566 -U root -d dev -t -A -c "${sql}"
 }
 
-# 1. Discover all tables in pg_cdc_publication
+# 1. Discover all tables in pg_cdc_publication (schema + table)
 TABLES=$(query_postgres "
-    SELECT c.relname
+    SELECT n.nspname || '|' || c.relname
     FROM pg_publication_rel pr
     JOIN pg_class c ON c.oid = pr.prrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_publication p ON p.oid = pr.prpubid
     WHERE p.pubname = 'pg_cdc_publication'
-    ORDER BY c.relname;
+    ORDER BY n.nspname, c.relname;
 ")
 
 if [ -z "${TABLES}" ]; then
@@ -56,12 +57,19 @@ fi
 FAILED_TABLES=0
 TOTAL_TABLES=0
 
-for tbl in ${TABLES}; do
+for entry in ${TABLES}; do
+    schema=$(echo "${entry}" | cut -d'|' -f1)
+    tbl=$(echo "${entry}" | cut -d'|' -f2)
     TOTAL_TABLES=$((TOTAL_TABLES + 1))
-    rw_source="${tbl}_source"
 
-    echo "Checking Table: '${tbl}'..."
-    PG_COUNT=$(query_postgres "SELECT COUNT(*) FROM public.${tbl};")
+    if [ "${schema}" = "public" ]; then
+        rw_source="${tbl}_source"
+    else
+        rw_source="${schema}_${tbl}_source"
+    fi
+
+    echo "Checking Table: '${schema}.${tbl}'..."
+    PG_COUNT=$(query_postgres "SELECT COUNT(*) FROM \"${schema}\".\"${tbl}\";")
     
     # Check if RisingWave source table exists
     RW_EXISTS=$(query_risingwave "SELECT count(*) FROM information_schema.tables WHERE table_name = '${rw_source}';")
@@ -71,13 +79,24 @@ for tbl in ${TABLES}; do
         continue
     fi
 
-    RW_COUNT=$(query_risingwave "SELECT COUNT(*) FROM ${rw_source};")
-    echo "  PostgreSQL (${tbl}): ${PG_COUNT} rows | RisingWave (${rw_source}): ${RW_COUNT} rows"
+    # Wait for CDC streaming convergence (up to 15s)
+    RECONCILED=false
+    RW_COUNT=0
+    for attempt in $(seq 1 15); do
+        RW_COUNT=$(query_risingwave "SELECT COUNT(*) FROM ${rw_source};")
+        if [ "${PG_COUNT}" -eq "${RW_COUNT}" ]; then
+            RECONCILED=true
+            break
+        fi
+        sleep 1
+    done
 
-    if [ "${PG_COUNT}" -eq "${RW_COUNT}" ]; then
-        echo "  ✓ '${tbl}' reconciled perfectly (${PG_COUNT} rows)."
+    echo "  PostgreSQL (${schema}.${tbl}): ${PG_COUNT} rows | RisingWave (${rw_source}): ${RW_COUNT} rows"
+
+    if [ "${RECONCILED}" = true ]; then
+        echo "  ✓ '${schema}.${tbl}' reconciled perfectly (${PG_COUNT} rows)."
     else
-        echo "  ❌ MISMATCH: PostgreSQL has ${PG_COUNT} rows, RisingWave has ${RW_COUNT} rows!"
+        echo "  ❌ MISMATCH: PostgreSQL has ${PG_COUNT} rows, RisingWave has ${RW_COUNT} rows (timed out after 15s)!"
         FAILED_TABLES=$((FAILED_TABLES + 1))
     fi
 done
