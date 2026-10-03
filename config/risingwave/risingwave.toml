@@ -1,0 +1,20 @@
+# ==============================================================================
+# RisingWave Configuration for MicroVM Deployment & Iceberg Ingestion
+# ==============================================================================
+
+[server]
+# Bind address
+heartbeat_interval_ms = 1000
+
+[streaming]
+# Streaming memory and buffer settings
+checkpoint_interval_ms = 10000
+min_checkpoint_interval_ms = 1000
+
+[storage]
+# Storage cache and buffer tuning
+share_buffers = true
+
+[batch]
+# Batch execution memory
+enable_barrier_read = true

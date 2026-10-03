@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""
+Generic Pipeline Manager for PostgreSQL CDC -> RisingWave -> Apache Iceberg (Lakekeeper)
+Introspects arbitrary application tables in PostgreSQL and dynamically generates
+and configures RisingWave CDC source tables and Iceberg sinks.
+"""
+
+import os
+import sys
+import argparse
+import subprocess
+import json
+import urllib.request
+import urllib.error
+from typing import List, Dict, Optional, Tuple
+
+# Type mapping dictionary: PostgreSQL -> RisingWave Source SQL Type
+PG_TO_RW_TYPE_MAP = {
+    "varchar": "VARCHAR",
+    "character varying": "VARCHAR",
+    "text": "VARCHAR",
+    "char": "VARCHAR",
+    "character": "VARCHAR",
+    "bpchar": "VARCHAR",
+    "uuid": "VARCHAR",
+    "citext": "VARCHAR",
+    "int2": "SMALLINT",
+    "smallint": "SMALLINT",
+    "smallserial": "SMALLINT",
+    "int4": "INT",
+    "integer": "INT",
+    "serial": "INT",
+    "int8": "BIGINT",
+    "bigint": "BIGINT",
+    "bigserial": "BIGINT",
+    "numeric": "NUMERIC",
+    "decimal": "NUMERIC",
+    "real": "REAL",
+    "float4": "REAL",
+    "double precision": "DOUBLE PRECISION",
+    "float8": "DOUBLE PRECISION",
+    "bool": "BOOLEAN",
+    "boolean": "BOOLEAN",
+    "date": "DATE",
+    "time": "TIME",
+    "time without time zone": "TIME",
+    "timestamp": "TIMESTAMP",
+    "timestamp without time zone": "TIMESTAMP",
+    "timestamptz": "TIMESTAMPTZ",
+    "timestamp with time zone": "TIMESTAMPTZ",
+    "json": "JSONB",
+    "jsonb": "JSONB",
+    "bytea": "BYTEA",
+}
+
+def load_env_defaults():
+    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    env_file = os.path.join(root_dir, ".env")
+    if os.path.exists(env_file):
+        with open(env_file, "r") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    if k not in os.environ:
+                        os.environ[k] = v.strip().strip("'\"")
+
+def get_config():
+    load_env_defaults()
+    return {
+        "pg_user": os.getenv("POSTGRES_USER", "postgres"),
+        "pg_password": os.getenv("POSTGRES_PASSWORD", "postgres"),
+        "pg_db": os.getenv("POSTGRES_DB", "oltp"),
+        "pg_host": "postgres",
+        "pg_port": "5432",
+        "s3_endpoint": os.getenv("S3_ENDPOINT", "http://minio:9000"),
+        "s3_bucket": os.getenv("S3_BUCKET", "warehouse"),
+        "s3_region": os.getenv("S3_REGION", "us-east-1"),
+        "aws_access_key_id": os.getenv("AWS_ACCESS_KEY_ID", "minioadmin"),
+        "aws_secret_access_key": os.getenv("AWS_SECRET_ACCESS_KEY", "minioadmin"),
+        "s3_path_style_access": os.getenv("S3_PATH_STYLE_ACCESS", "true"),
+        "lakekeeper_uri": os.getenv("LAKEKEEPER_URI", "http://lakekeeper:8181/catalog"),
+        "lakekeeper_warehouse": os.getenv("LAKEKEEPER_WAREHOUSE", "lakehouse"),
+        "lakekeeper_admin_url": os.getenv("LAKEKEEPER_ADMIN_URL", "http://localhost:8181"),
+        "rw_host": "risingwave",
+        "rw_port": "4566",
+        "rw_db": "dev",
+        "rw_user": "root",
+    }
+
+def run_pg_query(sql: str) -> str:
+    cfg = get_config()
+    cmd = [
+        "docker", "compose", "exec", "-T", "postgres",
+        "env", f"PGPASSWORD={cfg['pg_password']}",
+        "psql", "-U", cfg["pg_user"], "-d", cfg["pg_db"],
+        "-t", "-A", "-c", sql
+    ]
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"PostgreSQL query failed: {res.stderr.strip()}\nSQL: {sql}")
+    return res.stdout.strip()
+
+def run_rw_query(sql: str) -> str:
+    cfg = get_config()
+    cmd = [
+        "docker", "compose", "exec", "-T", "postgres",
+        "psql", "-h", cfg["rw_host"], "-p", cfg["rw_port"],
+        "-U", cfg["rw_user"], "-d", cfg["rw_db"],
+        "-t", "-A", "-c", sql
+    ]
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"RisingWave query failed: {res.stderr.strip()}\nSQL: {sql}")
+    return res.stdout.strip()
+
+def map_column_type(data_type: str, udt_name: str) -> str:
+    dt = data_type.lower()
+    udt = udt_name.lower()
+    if dt in PG_TO_RW_TYPE_MAP:
+        return PG_TO_RW_TYPE_MAP[dt]
+    if udt in PG_TO_RW_TYPE_MAP:
+        return PG_TO_RW_TYPE_MAP[udt]
+    return "VARCHAR"
+
+def introspect_table(table_name: str, schema: str = "public") -> Dict:
+    # 1. Query Columns
+    col_sql = f"""
+    SELECT 
+        c.column_name, 
+        c.data_type, 
+        c.udt_name,
+        c.is_nullable,
+        CASE WHEN pk.column_name IS NOT NULL THEN 'YES' ELSE 'NO' END AS is_pk
+    FROM information_schema.columns c
+    LEFT JOIN (
+        SELECT kcu.column_name
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu 
+          ON tc.constraint_name = kcu.constraint_name 
+         AND tc.table_schema = kcu.table_schema
+        WHERE tc.constraint_type = 'PRIMARY KEY'
+          AND tc.table_schema = '{schema}'
+          AND tc.table_name = '{table_name}'
+    ) pk ON c.column_name = pk.column_name
+    WHERE c.table_schema = '{schema}' AND c.table_name = '{table_name}'
+    ORDER BY c.ordinal_position;
+    """
+    out = run_pg_query(col_sql)
+    if not out:
+        raise ValueError(f"Table '{schema}.{table_name}' was not found in PostgreSQL.")
+
+    columns = []
+    primary_keys = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("|")
+        if len(parts) >= 5:
+            col_name, dt, udt, nullable, is_pk = parts[0], parts[1], parts[2], parts[3], parts[4]
+            rw_type = map_column_type(dt, udt)
+            columns.append({
+                "name": col_name,
+                "pg_type": dt,
+                "rw_type": rw_type,
+                "is_pk": (is_pk == "YES")
+            })
+            if is_pk == "YES":
+                primary_keys.append(col_name)
+
+    if not primary_keys:
+        raise ValueError(f"Table '{schema}.{table_name}' has no PRIMARY KEY defined. CDC Iceberg upsert requires a primary key.")
+
+    return {
+        "schema": schema,
+        "table": table_name,
+        "columns": columns,
+        "primary_keys": primary_keys
+    }
+
+_lakekeeper_initialized = False
+_shared_source_initialized = False
+
+def ensure_lakekeeper_warehouse():
+    global _lakekeeper_initialized
+    if _lakekeeper_initialized:
+        return
+    cfg = get_config()
+    base_url = cfg["lakekeeper_admin_url"]
+    wh_name = cfg["lakekeeper_warehouse"]
+
+    # 1. Attempt bootstrap if not yet done
+    try:
+        req = urllib.request.Request(
+            f"{base_url}/management/v1/bootstrap",
+            data=json.dumps({"accept-terms-of-use": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=3) as _:
+            pass
+    except Exception:
+        pass
+
+    # 2. Check existing warehouses and create if absent
+    try:
+        req = urllib.request.Request(f"{base_url}/management/v1/warehouse")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            existing = [w.get("name") for w in data.get("warehouses", [])]
+            if wh_name in existing:
+                _lakekeeper_initialized = True
+                return
+
+        storage_profile = {
+            "type": "s3",
+            "bucket": cfg["s3_bucket"],
+            "region": cfg["s3_region"],
+            "endpoint": cfg["s3_endpoint"] if not cfg["s3_endpoint"].endswith("/") else cfg["s3_endpoint"][:-1],
+            "path-style-access": str(cfg["s3_path_style_access"]).lower() == "true",
+            "sts-enabled": False,
+            "flavor": "minio" if "minio" in cfg["s3_endpoint"] else "aws"
+        }
+        payload = {
+            "warehouse-name": wh_name,
+            "storage-profile": storage_profile,
+            "storage-credential": {
+                "type": "s3",
+                "credential-type": "access-key",
+                "access-key-id": cfg["aws_access_key_id"],
+                "secret-access-key": cfg["aws_secret_access_key"]
+            }
+        }
+        create_req = urllib.request.Request(
+            f"{base_url}/management/v1/warehouse",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(create_req, timeout=5) as _:
+            print(f"✓ Initialized Lakekeeper warehouse '{wh_name}'.")
+        _lakekeeper_initialized = True
+    except Exception as e:
+        print(f"Note: Lakekeeper warehouse setup: {e}")
+
+def ensure_risingwave_shared_source():
+    global _shared_source_initialized
+    if _shared_source_initialized:
+        return
+    cfg = get_config()
+    rw_source_sql = f"""
+    CREATE SOURCE IF NOT EXISTS pg_cdc_source WITH (
+        connector = 'postgres-cdc',
+        hostname = '{cfg['pg_host']}',
+        port = '{cfg['pg_port']}',
+        username = '{cfg['pg_user']}',
+        password = '{cfg['pg_password']}',
+        database.name = '{cfg['pg_db']}',
+        slot.name = 'rw_cdc_slot',
+        publication.name = 'pg_cdc_publication'
+    );
+    """
+    run_rw_query(rw_source_sql)
+    _shared_source_initialized = True
+
+def register_table(table_name: str, schema: str = "public"):
+    cfg = get_config()
+    ensure_lakekeeper_warehouse()
+    ensure_risingwave_shared_source()
+
+    print(f"[*] Introspecting PostgreSQL table '{schema}.{table_name}'...")
+    meta = introspect_table(table_name, schema)
+    
+    pks_str = ", ".join(meta["primary_keys"])
+    print(f"    Found {len(meta['columns'])} columns. Primary Key(s): [{pks_str}]")
+
+    # 1. Ensure REPLICA IDENTITY FULL and Publication membership in PostgreSQL
+    print(f"[*] Configuring PostgreSQL replication identity & publication for '{table_name}'...")
+    pg_prep = f"""
+    ALTER TABLE {schema}.{table_name} REPLICA IDENTITY FULL;
+    DO $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'pg_cdc_publication') THEN
+            CREATE PUBLICATION pg_cdc_publication;
+        END IF;
+    END $$;
+    ALTER PUBLICATION pg_cdc_publication ADD TABLE {schema}.{table_name};
+    """
+    try:
+        run_pg_query(pg_prep)
+    except Exception as e:
+        # Ignore if already in publication
+        if "already in publication" not in str(e):
+            print(f"    Note: {e}")
+
+    # 2. Build RisingWave CDC Source Table DDL using shared source
+    col_defs = [f"    {c['name']} {c['rw_type']}" for c in meta["columns"]]
+    col_defs_str = ",\n".join(col_defs)
+    
+    rw_source_table = f"{table_name}_source"
+    rw_source_sql = f"""
+    CREATE TABLE IF NOT EXISTS {rw_source_table} (
+    {col_defs_str},
+        PRIMARY KEY ({pks_str})
+    ) FROM pg_cdc_source TABLE '{schema}.{table_name}';
+    """
+    print(f"[*] Registering RisingWave CDC source table '{rw_source_table}'...")
+    run_rw_query(rw_source_sql)
+
+    # 3. Build RisingWave Iceberg Sink DDL
+    rw_sink_name = f"{table_name}_iceberg_sink"
+    iceberg_table_name = f"{table_name}_lakehouse"
+    rw_sink_sql = f"""
+    CREATE SINK IF NOT EXISTS {rw_sink_name}
+    FROM {rw_source_table}
+    WITH (
+        connector = 'iceberg',
+        type = 'upsert',
+        primary_key = '{pks_str}',
+        catalog.type = 'rest',
+        catalog.uri = '{cfg['lakekeeper_uri']}',
+        catalog.warehouse = '{cfg['lakekeeper_warehouse']}',
+        database.name = 'lakehouse',
+        table.name = '{iceberg_table_name}',
+        s3.endpoint = '{cfg['s3_endpoint']}',
+        s3.access.key = '{cfg['aws_access_key_id']}',
+        s3.secret.key = '{cfg['aws_secret_access_key']}',
+        s3.region = '{cfg['s3_region']}',
+        s3.path.style.access = '{cfg['s3_path_style_access']}',
+        create_table_if_not_exists = 'true'
+    );
+    """
+    print(f"[*] Registering RisingWave Iceberg sink '{rw_sink_name}'...")
+    run_rw_query(rw_sink_sql)
+
+    print(f"✓ Table '{table_name}' successfully registered into CDC -> Iceberg pipeline!")
+
+def sync_all(schema: str = "public"):
+    print(f"[*] Discovering all candidate application tables in '{schema}' schema...")
+    list_sql = f"""
+    SELECT tablename FROM pg_tables 
+    WHERE schemaname = '{schema}' 
+      AND tablename NOT LIKE 'pg_%' 
+      AND tablename NOT LIKE 'sql_%'
+      AND tablename NOT LIKE '_sqlx_%'
+      AND tablename NOT IN (
+          'warehouse', 'warehouse_statistics', 'warehouse_statistics_history',
+          'table', 'table_schema', 'table_current_schema', 'table_partition_spec',
+          'table_default_partition_spec', 'table_sort_order', 'table_default_sort_order',
+          'table_snapshot', 'table_snapshot_log', 'table_metadata_log', 'table_properties',
+          'table_statistics', 'table_encryption_keys', 'table_refs', 'tabular',
+          'partition_statistics', 'generic_table', 'generic_table_properties',
+          'view', 'view_schema', 'view_version', 'view_version_log', 'view_properties',
+          'view_representation', 'current_view_metadata_version',
+          'namespace', 'project', 'role', 'role_assignment', 'role_assignment_sync',
+          'role_membership', 'role_members_sync', 'secret', 'server', 'task',
+          'task_config', 'task_log', 'users', 'idempotency_record', 'endpoint_statistics'
+      )
+    ORDER BY tablename;
+    """
+    out = run_pg_query(list_sql)
+    if not out:
+        print("No user tables found in PostgreSQL.")
+        return
+
+    tables = [t.strip() for t in out.splitlines() if t.strip()]
+    print(f"Found {len(tables)} tables: {', '.join(tables)}")
+
+    for t in tables:
+        try:
+            register_table(t, schema)
+        except Exception as e:
+            print(f"⚠️  Skipping table '{t}': {e}")
+
+def list_tables(schema: str = "public"):
+    print("=== Registered Pipelines Status ===")
+    pg_tables_raw = run_pg_query(f"""
+        SELECT c.relname,
+               CASE WHEN pub.prrelid IS NOT NULL THEN 'YES' ELSE 'NO' END AS in_pub
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN (
+            SELECT pr.prrelid 
+            FROM pg_publication_rel pr
+            JOIN pg_publication p ON p.oid = pr.prpubid
+            WHERE p.pubname = 'pg_cdc_publication'
+        ) pub ON pub.prrelid = c.oid
+        WHERE n.nspname = '{schema}' AND c.relkind = 'r'
+          AND c.relname NOT LIKE 'pg_%'
+          AND c.relname NOT LIKE 'sql_%'
+          AND c.relname NOT LIKE '_sqlx_%'
+          AND c.relname NOT IN (
+              'warehouse', 'warehouse_statistics', 'warehouse_statistics_history',
+              'table', 'table_schema', 'table_current_schema', 'table_partition_spec',
+              'table_default_partition_spec', 'table_sort_order', 'table_default_sort_order',
+              'table_snapshot', 'table_snapshot_log', 'table_metadata_log', 'table_properties',
+              'table_statistics', 'table_encryption_keys', 'table_refs', 'tabular',
+              'partition_statistics', 'generic_table', 'generic_table_properties',
+              'view', 'view_schema', 'view_version', 'view_version_log', 'view_properties',
+              'view_representation', 'current_view_metadata_version',
+              'namespace', 'project', 'role', 'role_assignment', 'role_assignment_sync',
+              'role_membership', 'role_members_sync', 'secret', 'server', 'task',
+              'task_config', 'task_log', 'users', 'idempotency_record', 'endpoint_statistics'
+          )
+        ORDER BY c.relname;
+    """)
+    
+    rw_tables_raw = run_rw_query("SELECT name FROM rw_catalog.rw_tables;")
+    rw_sinks_raw = run_rw_query("SELECT name FROM rw_catalog.rw_sinks;")
+
+    rw_tables = set(t.strip() for t in rw_tables_raw.splitlines() if t.strip())
+    rw_sinks = set(s.strip() for s in rw_sinks_raw.splitlines() if s.strip())
+
+    print(f"{'Table Name':<20} | {'In Publication':<15} | {'RW Source Table':<20} | {'RW Iceberg Sink':<20}")
+    print("-" * 82)
+    for line in pg_tables_raw.splitlines():
+        if not line.strip():
+            continue
+        tbl, in_pub = line.split("|")
+        src_name = f"{tbl}_source"
+        sink_name = f"{tbl}_iceberg_sink"
+        has_src = "YES" if src_name in rw_tables else "NO"
+        has_sink = "YES" if sink_name in rw_sinks else "NO"
+        print(f"{tbl:<20} | {in_pub:<15} | {has_src:<20} | {has_sink:<20}")
+
+def drop_table(table_name: str, schema: str = "public"):
+    print(f"[*] Deregistering table '{table_name}' from pipeline...")
+    rw_sink_name = f"{table_name}_iceberg_sink"
+    rw_source_table = f"{table_name}_source"
+
+    try:
+        run_rw_query(f"DROP SINK IF EXISTS {rw_sink_name};")
+        print(f"✓ Dropped sink '{rw_sink_name}'")
+    except Exception as e:
+        print(f"Note: {e}")
+
+    try:
+        run_rw_query(f"DROP TABLE IF EXISTS {rw_source_table};")
+        print(f"✓ Dropped source table '{rw_source_table}'")
+    except Exception as e:
+        print(f"Note: {e}")
+
+    try:
+        run_pg_query(f"ALTER PUBLICATION pg_cdc_publication DROP TABLE IF EXISTS {schema}.{table_name};")
+        print(f"✓ Removed '{table_name}' from pg_cdc_publication")
+    except Exception as e:
+        print(f"Note: {e}")
+
+def compact_table(table_name: Optional[str] = None):
+    def _run_vacuum(sink: str):
+        print(f"[*] Running maintenance/compaction on '{sink}'...")
+        try:
+            run_rw_query(f"VACUUM FULL {sink};")
+            print(f"✓ Full compaction completed for '{sink}'.")
+        except Exception as e:
+            if "compactor" in str(e).lower() or "no iceberg compactor" in str(e).lower():
+                try:
+                    run_rw_query(f"VACUUM {sink};")
+                    print(f"✓ Manifest rewrite & snapshot expiration completed for '{sink}'.")
+                except Exception as inner_e:
+                    print(f"Error maintaining '{sink}': {inner_e}")
+            else:
+                print(f"Error maintaining '{sink}': {e}")
+
+    if table_name:
+        sink_name = f"{table_name}_iceberg_sink"
+        _run_vacuum(sink_name)
+    else:
+        sinks_raw = run_rw_query("SELECT name FROM rw_catalog.rw_sinks;")
+        iceberg_sinks = [s.strip() for s in sinks_raw.splitlines() if "_iceberg_sink" in s]
+        if not iceberg_sinks:
+            print("No active Iceberg sinks found to compact.")
+            return
+        for s in iceberg_sinks:
+            _run_vacuum(s)
+
+def main():
+    parser = argparse.ArgumentParser(description="Generic Pipeline Manager for PostgreSQL CDC -> RisingWave -> Iceberg")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # register-table
+    reg_parser = subparsers.add_parser("register-table", help="Register an arbitrary table into the CDC pipeline")
+    reg_parser.add_argument("--table", required=True, help="Name of the table")
+    reg_parser.add_argument("--schema", default="public", help="PostgreSQL schema name (default: public)")
+
+    # sync-all
+    sync_parser = subparsers.add_parser("sync-all", help="Auto-discover and register all candidate tables in schema")
+    sync_parser.add_argument("--schema", default="public", help="PostgreSQL schema name (default: public)")
+
+    # list-tables
+    list_parser = subparsers.add_parser("list-tables", help="List registered pipeline tables and their status")
+    list_parser.add_argument("--schema", default="public", help="PostgreSQL schema name (default: public)")
+
+    # drop-table
+    drop_parser = subparsers.add_parser("drop-table", help="Deregister table from RisingWave CDC & Iceberg sinks")
+    drop_parser.add_argument("--table", required=True, help="Name of the table")
+    drop_parser.add_argument("--schema", default="public", help="PostgreSQL schema name")
+
+    # compact-table
+    comp_parser = subparsers.add_parser("compact-table", help="Trigger Iceberg compaction")
+    comp_parser.add_argument("--table", default=None, help="Specific table name (or compact all if omitted)")
+
+    args = parser.parse_args()
+
+    if args.command == "register-table":
+        register_table(args.table, args.schema)
+    elif args.command == "sync-all":
+        sync_all(args.schema)
+    elif args.command == "list-tables":
+        list_tables(args.schema)
+    elif args.command == "drop-table":
+        drop_table(args.table, args.schema)
+    elif args.command == "compact-table":
+        compact_table(args.table)
+
+if __name__ == "__main__":
+    main()

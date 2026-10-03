@@ -1,0 +1,8 @@
+.git
+.specify
+specs
+.agent
+*.log
+.env
+.env.cloud
+volumes/
