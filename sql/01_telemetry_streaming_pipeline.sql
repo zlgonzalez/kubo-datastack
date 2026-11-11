@@ -82,13 +82,16 @@ FROM telemetry_event_staging
 WITH (
     connector = 'iceberg',
     type = 'append-only',
+    force_append_only = 'true',
     catalog.type = 'rest',
-    catalog.uri = 'http://lakekeeper:8181',
-    warehouse = 's3://warehouse/iceberg',
+    catalog.uri = 'http://lakekeeper:8181/catalog',
+    catalog.warehouse = 'lakehouse',
     database.name = 'telemetry',
     table.name = 'events',
     s3.endpoint = 'http://minio:9000',
     s3.access.key = 'minioadmin',
     s3.secret.key = 'minioadmin',
-    s3.region = 'us-east-1'
+    s3.region = 'us-east-1',
+    s3.path.style.access = 'true',
+    create_table_if_not_exists = 'true'
 );
