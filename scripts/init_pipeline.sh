@@ -24,7 +24,7 @@ docker compose exec -T postgres env PGPASSWORD="${POSTGRES_PASSWORD}" \
 echo "✓ Base CDC infrastructure and publication initialized."
 
 echo "=== [2/2] Auto-Synchronizing Existing Application Tables ==="
-python3 "${SCRIPT_DIR}/manage_pipeline.py" sync-all
+python3 "${SCRIPT_DIR}/manage_pipeline.py" sync-all --schema all
 
 echo "=================================================================="
 echo "✓ Pipeline initialization complete!"

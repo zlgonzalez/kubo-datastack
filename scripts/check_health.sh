@@ -38,7 +38,7 @@ if command -v curl >/dev/null 2>&1; then
 fi
 
 echo -e "\n=== [4/4] Dynamic Pipeline Registration Matrix ==="
-python3 "${SCRIPT_DIR}/manage_pipeline.py" list-tables || true
+python3 "${SCRIPT_DIR}/manage_pipeline.py" list-tables --schema all || true
 
 echo -e "\n=================================================================="
 echo " Observability Check Completed."
