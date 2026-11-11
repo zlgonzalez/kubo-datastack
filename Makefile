@@ -8,6 +8,7 @@ SHELL := /bin/bash
 # Environment files
 ENV_LOCAL := .env
 ENV_CLOUD := .env
+SCHEMA ?= all
 
 .PHONY: help
 help: ## Show available commands
@@ -62,11 +63,11 @@ register-table: ## Register arbitrary table into CDC -> Iceberg pipeline (Usage:
 
 .PHONY: sync-all
 sync-all: ## Auto-discover and register all candidate application tables
-	@python3 scripts/manage_pipeline.py sync-all
+	@python3 scripts/manage_pipeline.py sync-all --schema $(SCHEMA)
 
 .PHONY: list-tables
 list-tables: ## List registered tables and replication status across stack
-	@python3 scripts/manage_pipeline.py list-tables
+	@python3 scripts/manage_pipeline.py list-tables --schema $(SCHEMA)
 
 .PHONY: drop-table
 drop-table: ## Deregister a table from CDC and Iceberg (Usage: make drop-table TABLE=products)

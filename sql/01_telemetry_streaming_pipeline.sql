@@ -9,11 +9,13 @@ CREATE SOURCE IF NOT EXISTS pg_cdc_source WITH (
     port = '5432',
     username = 'postgres',
     password = 'postgres',
-    database.name = 'oltp'
+    database.name = 'oltp',
+    slot.name = 'rw_cdc_slot',
+    publication.name = 'pg_cdc_publication'
 );
 
 -- 2. Create CDC Ingestion Table with Primary Key
-CREATE TABLE IF NOT EXISTS telemetry_event_staging (
+CREATE TABLE IF NOT EXISTS telemetry_telemetry_event_staging_source (
     event_id VARCHAR,
     received_at TIMESTAMPTZ,
     client_timestamp TIMESTAMPTZ,
@@ -39,7 +41,7 @@ SELECT
     COUNT(DISTINCT device_info->>'device_model') AS impacted_device_models
 FROM
     TUMBLE(
-        telemetry_event_staging,
+        telemetry_telemetry_event_staging_source,
         received_at,
         INTERVAL '5 MINUTE'
     )
@@ -64,7 +66,7 @@ SELECT
     PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY (payload->>'duration_ms')::DOUBLE PRECISION) AS p99_duration_ms
 FROM
     TUMBLE(
-        telemetry_event_staging,
+        telemetry_telemetry_event_staging_source,
         received_at,
         INTERVAL '5 MINUTE'
     )
@@ -78,7 +80,7 @@ GROUP BY
 
 -- 5. Streaming Sink to Lakekeeper REST Catalog (MinIO / Cloudflare R2)
 CREATE SINK IF NOT EXISTS iceberg_telemetry_sink
-FROM telemetry_event_staging
+FROM telemetry_telemetry_event_staging_source
 WITH (
     connector = 'iceberg',
     type = 'append-only',
