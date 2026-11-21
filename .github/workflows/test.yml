@@ -25,6 +25,13 @@ jobs:
       - name: Ensure Environment Configuration
         run: make env
 
+      - name: Free Disk Space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          docker system prune -af --volumes || true
+          df -h
+
       - name: Start Data Stack
         run: make up
 
