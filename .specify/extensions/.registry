@@ -29,10 +29,14 @@
         "agy": [
           "speckit.speckit-implement.before",
           "speckit.speckit-implement.after"
+        ],
+        "codex": [
+          "speckit.speckit-implement.before",
+          "speckit.speckit-implement.after"
         ]
       },
       "registered_skills": [],
-      "installed_at": "2026-11-11T17:47:49.943176+00:00"
+      "installed_at": "2026-11-21T17:51:44.288855+00:00"
     },
     "speckit-plan": {
       "version": "0.1.0",
@@ -44,10 +48,14 @@
         "agy": [
           "speckit.speckit-plan.before",
           "speckit.speckit-plan.after"
+        ],
+        "codex": [
+          "speckit.speckit-plan.before",
+          "speckit.speckit-plan.after"
         ]
       },
       "registered_skills": [],
-      "installed_at": "2026-11-11T17:47:50.053119+00:00"
+      "installed_at": "2026-11-21T17:51:44.484152+00:00"
     },
     "speckit-specify": {
       "version": "0.1.0",
@@ -59,10 +67,14 @@
         "agy": [
           "speckit.speckit-specify.before",
           "speckit.speckit-specify.after"
+        ],
+        "codex": [
+          "speckit.speckit-specify.before",
+          "speckit.speckit-specify.after"
         ]
       },
       "registered_skills": [],
-      "installed_at": "2026-11-11T17:47:50.157365+00:00"
+      "installed_at": "2026-11-21T17:51:44.682384+00:00"
     }
   }
 }

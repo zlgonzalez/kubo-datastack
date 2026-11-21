@@ -80,6 +80,14 @@ def get_config():
         "aws_access_key_id": os.getenv("AWS_ACCESS_KEY_ID", "minioadmin"),
         "aws_secret_access_key": os.getenv("AWS_SECRET_ACCESS_KEY", "minioadmin"),
         "s3_path_style_access": os.getenv("S3_PATH_STYLE_ACCESS", "true"),
+        # Endpoint stored in the Lakekeeper warehouse storage profile. It is
+        # vended to every catalog client, including the Lakekeeper UI's
+        # in-browser DuckDB-WASM previews, so it must be resolvable both inside
+        # the Docker network and from the host browser. `*.localhost` names are
+        # resolved to loopback by browsers and to MinIO via a Docker alias.
+        "lakekeeper_s3_endpoint": os.getenv(
+            "LAKEKEEPER_S3_ENDPOINT", os.getenv("S3_ENDPOINT", "http://minio:9000")
+        ),
         "lakekeeper_uri": os.getenv("LAKEKEEPER_URI", "http://lakekeeper:8181/catalog"),
         "lakekeeper_warehouse": os.getenv("LAKEKEEPER_WAREHOUSE", "lakehouse"),
         "lakekeeper_admin_url": os.getenv("LAKEKEEPER_ADMIN_URL", "http://localhost:8181"),
@@ -87,6 +95,8 @@ def get_config():
         "rw_port": "4566",
         "rw_db": "dev",
         "rw_user": "root",
+        "rw_background_ddl": os.getenv("RW_BACKGROUND_DDL", "true").lower() == "true",
+        "rw_streaming_parallelism": os.getenv("RW_STREAMING_PARALLELISM", "").strip(),
     }
 
 def run_pg_query(sql: str) -> str:
@@ -182,6 +192,54 @@ def introspect_table(table_name: str, schema: str = "public") -> Dict:
 _lakekeeper_initialized = False
 _shared_source_initialized = False
 
+def _reconcile_warehouse_endpoint(base_url: str, warehouse: Dict, endpoint: str, storage_credential: Dict, is_minio: bool):
+    """Make an existing warehouse usable by the Lakekeeper UI's table preview.
+
+    The UI previews tables with DuckDB-WASM in the browser, which needs:
+      * an S3 endpoint the browser can resolve (not Docker-internal `minio:9000`)
+      * STS-vended credentials (DuckDB-WASM cannot use remote signing)
+    Otherwise it fails with a misleading "CORS Error" message.
+    """
+    profile = {k: v for k, v in (warehouse.get("storage-profile") or {}).items() if v is not None}
+    if profile.get("type") != "s3":
+        return
+    current = (profile.get("endpoint") or "").rstrip("/")
+    wanted_sts = is_minio or bool(profile.get("sts-enabled"))
+    if current == endpoint and bool(profile.get("sts-enabled")) == wanted_sts:
+        return
+    profile["endpoint"] = endpoint
+    if is_minio:
+        profile["sts-enabled"] = True
+        profile["flavor"] = "minio"
+    payload = {"storage-profile": profile, "storage-credential": storage_credential}
+    req = urllib.request.Request(
+        f"{base_url}/management/v1/warehouse/{warehouse['id']}/storage",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as _:
+            print(f"✓ Updated Lakekeeper warehouse '{warehouse.get('name')}': endpoint {current} -> {endpoint}, sts-enabled={profile.get('sts-enabled')}")
+    except urllib.error.HTTPError as e:
+        print(f"Note: Could not update warehouse S3 endpoint: {e} {e.read().decode('utf-8', 'replace')}")
+
+def ensure_warehouse_cli():
+    """Bootstrap/create/reconcile the Lakekeeper warehouse (used by `make up`)."""
+    import time
+    cfg = get_config()
+    deadline = time.time() + 60
+    while True:
+        try:
+            with urllib.request.urlopen(f"{cfg['lakekeeper_admin_url']}/health", timeout=3) as _:
+                break
+        except Exception:
+            if time.time() > deadline:
+                print("Note: Lakekeeper not reachable; skipping warehouse setup.")
+                return
+            time.sleep(2)
+    ensure_lakekeeper_warehouse()
+
 def ensure_lakekeeper_warehouse():
     global _lakekeeper_initialized
     if _lakekeeper_initialized:
@@ -202,34 +260,41 @@ def ensure_lakekeeper_warehouse():
     except Exception:
         pass
 
+    endpoint = cfg["lakekeeper_s3_endpoint"].rstrip("/")
+    is_minio = "minio" in endpoint
+    storage_credential = {
+        "type": "s3",
+        "credential-type": "access-key",
+        "access-key-id": cfg["aws_access_key_id"],
+        "secret-access-key": cfg["aws_secret_access_key"]
+    }
+
     # 2. Check existing warehouses and create if absent
     try:
         req = urllib.request.Request(f"{base_url}/management/v1/warehouse")
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            existing = [w.get("name") for w in data.get("warehouses", [])]
-            if wh_name in existing:
-                _lakekeeper_initialized = True
-                return
+            for w in data.get("warehouses", []):
+                if w.get("name") == wh_name:
+                    _reconcile_warehouse_endpoint(base_url, w, endpoint, storage_credential, is_minio)
+                    _lakekeeper_initialized = True
+                    return
 
         storage_profile = {
             "type": "s3",
             "bucket": cfg["s3_bucket"],
             "region": cfg["s3_region"],
-            "endpoint": cfg["s3_endpoint"] if not cfg["s3_endpoint"].endswith("/") else cfg["s3_endpoint"][:-1],
+            "endpoint": endpoint,
             "path-style-access": str(cfg["s3_path_style_access"]).lower() == "true",
-            "sts-enabled": False,
-            "flavor": "minio" if "minio" in cfg["s3_endpoint"] else "aws"
+            # DuckDB-WASM (Lakekeeper UI preview) cannot use remote signing; it
+            # needs STS-vended credentials, which MinIO supports natively.
+            "sts-enabled": is_minio,
+            "flavor": "minio" if is_minio else "aws"
         }
         payload = {
             "warehouse-name": wh_name,
             "storage-profile": storage_profile,
-            "storage-credential": {
-                "type": "s3",
-                "credential-type": "access-key",
-                "access-key-id": cfg["aws_access_key_id"],
-                "secret-access-key": cfg["aws_secret_access_key"]
-            }
+            "storage-credential": storage_credential
         }
         create_req = urllib.request.Request(
             f"{base_url}/management/v1/warehouse",
@@ -262,10 +327,29 @@ def ensure_risingwave_shared_source():
     run_rw_query(rw_source_sql)
     _shared_source_initialized = True
 
-def register_table(table_name: str, schema: str = "public"):
+def register_table(
+    table_name: str,
+    schema: str = "public",
+    background_ddl: Optional[bool] = None,
+    parallelism: Optional[int] = None,
+):
     cfg = get_config()
     ensure_lakekeeper_warehouse()
     ensure_risingwave_shared_source()
+
+    use_background_ddl = cfg["rw_background_ddl"] if background_ddl is None else background_ddl
+    eff_parallelism = parallelism
+    if eff_parallelism is None and cfg["rw_streaming_parallelism"]:
+        eff_parallelism = int(cfg["rw_streaming_parallelism"])
+
+    session_prefix_stmts = []
+    if eff_parallelism is not None:
+        session_prefix_stmts.append(f"SET streaming_parallelism = {eff_parallelism};")
+    sink_session_stmts = list(session_prefix_stmts)
+    if use_background_ddl:
+        sink_session_stmts.append("SET BACKGROUND_DDL = true;")
+    table_session_prefix = "\n".join(session_prefix_stmts)
+    sink_session_prefix = "\n".join(sink_session_stmts)
 
     print(f"[*] Introspecting PostgreSQL table '{schema}.{table_name}'...")
     meta = introspect_table(table_name, schema)
@@ -298,6 +382,7 @@ def register_table(table_name: str, schema: str = "public"):
     rw_prefix = f"{schema}_" if schema != "public" else ""
     rw_source_table = f"{rw_prefix}{table_name}_source"
     rw_source_sql = f"""
+    {table_session_prefix}
     CREATE TABLE IF NOT EXISTS {rw_source_table} (
 {col_defs_str},
         PRIMARY KEY ({pks_str})
@@ -307,15 +392,21 @@ def register_table(table_name: str, schema: str = "public"):
     run_rw_query(rw_source_sql)
 
     # 3. Build RisingWave Iceberg Sink DDL
+    # Note: force_compaction = 'true' deduplicates multiple updates per key within a single
+    # checkpoint barrier. snapshot = 'false' is intentionally omitted here because upsert sinks
+    # from CDC retract streams require snapshot mode in RisingWave 3.x and initial Iceberg loads
+    # need historical rows.
     rw_sink_name = f"{rw_prefix}{table_name}_iceberg_sink"
     iceberg_table_name = f"{rw_prefix}{table_name}_lakehouse"
     rw_sink_sql = f"""
+    {sink_session_prefix}
     CREATE SINK IF NOT EXISTS {rw_sink_name}
     FROM {rw_source_table}
     WITH (
         connector = 'iceberg',
         type = 'upsert',
         primary_key = '{pks_str}',
+        force_compaction = 'true',
         catalog.type = 'rest',
         catalog.uri = '{cfg['lakekeeper_uri']}',
         catalog.warehouse = '{cfg['lakekeeper_warehouse']}',
@@ -347,11 +438,15 @@ def get_target_schemas(schema: str) -> List[str]:
         return [s.strip() for s in schema.split(",") if s.strip()]
     return [schema]
 
-def sync_all(schema: str = "public"):
+def sync_all(
+    schema: str = "public",
+    background_ddl: Optional[bool] = None,
+    parallelism: Optional[int] = None,
+):
     schemas = get_target_schemas(schema)
     if len(schemas) > 1:
         for s in schemas:
-            sync_all(s)
+            sync_all(s, background_ddl=background_ddl, parallelism=parallelism)
         return
 
     target_schema = schemas[0]
@@ -392,7 +487,7 @@ def sync_all(schema: str = "public"):
 
     for t in tables:
         try:
-            register_table(t, target_schema)
+            register_table(t, target_schema, background_ddl=background_ddl, parallelism=parallelism)
         except Exception as e:
             print(f"⚠️  Skipping table '{target_schema}.{t}': {e}")
 
@@ -521,10 +616,14 @@ def main():
     reg_parser = subparsers.add_parser("register-table", help="Register an arbitrary table into the CDC pipeline")
     reg_parser.add_argument("--table", required=True, help="Name of the table")
     reg_parser.add_argument("--schema", default="public", help="PostgreSQL schema name (default: public)")
+    reg_parser.add_argument("--no-background-ddl", action="store_true", help="Wait synchronously for sink backfill instead of using BACKGROUND_DDL")
+    reg_parser.add_argument("--parallelism", type=int, default=None, help="Explicit RisingWave streaming_parallelism for created jobs")
 
     # sync-all
     sync_parser = subparsers.add_parser("sync-all", help="Auto-discover and register all candidate tables in schema")
     sync_parser.add_argument("--schema", default="public", help="PostgreSQL schema name (default: public)")
+    sync_parser.add_argument("--no-background-ddl", action="store_true", help="Wait synchronously for sink backfill instead of using BACKGROUND_DDL")
+    sync_parser.add_argument("--parallelism", type=int, default=None, help="Explicit RisingWave streaming_parallelism for created jobs")
 
     # list-tables
     list_parser = subparsers.add_parser("list-tables", help="List registered pipeline tables and their status")
@@ -539,12 +638,20 @@ def main():
     comp_parser = subparsers.add_parser("compact-table", help="Trigger Iceberg compaction")
     comp_parser.add_argument("--table", default=None, help="Specific table name (or compact all if omitted)")
 
+    # ensure-warehouse
+    subparsers.add_parser("ensure-warehouse", help="Bootstrap Lakekeeper and create/reconcile the warehouse")
+
     args = parser.parse_args()
 
+    if args.command == "ensure-warehouse":
+        ensure_warehouse_cli()
+
     if args.command == "register-table":
-        register_table(args.table, args.schema)
+        bg = False if args.no_background_ddl else None
+        register_table(args.table, args.schema, background_ddl=bg, parallelism=args.parallelism)
     elif args.command == "sync-all":
-        sync_all(args.schema)
+        bg = False if args.no_background_ddl else None
+        sync_all(args.schema, background_ddl=bg, parallelism=args.parallelism)
     elif args.command == "list-tables":
         list_tables(args.schema)
     elif args.command == "drop-table":

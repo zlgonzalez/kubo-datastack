@@ -25,10 +25,22 @@ DROP PUBLICATION IF EXISTS pg_cdc_publication;
 CREATE PUBLICATION pg_cdc_publication FOR TABLE public.orders;
 
 -- -----------------------------------------------------------------------------
--- 2. RisingWave Ingestion & CDC Source
+-- 2. RisingWave Ingestion & CDC Source (Two-Step Shared Source Pattern)
 -- -----------------------------------------------------------------------------
 
--- Create native CDC table tracking PostgreSQL logical replication
+-- Step 1: Shared PostgreSQL CDC connection source (no schema, no FORMAT)
+CREATE SOURCE IF NOT EXISTS pg_cdc_source WITH (
+    connector = 'postgres-cdc',
+    hostname = 'postgres',
+    port = '5432',
+    username = '${POSTGRES_USER}',
+    password = '${POSTGRES_PASSWORD}',
+    database.name = '${POSTGRES_DB}',
+    slot.name = 'rw_cdc_slot',
+    publication.name = 'pg_cdc_publication'
+);
+
+-- Step 2: Per-table CDC ingestion table with Primary Key
 CREATE TABLE IF NOT EXISTS orders_source (
     order_id        VARCHAR,
     customer_id     VARCHAR,
@@ -39,21 +51,14 @@ CREATE TABLE IF NOT EXISTS orders_source (
     created_at      TIMESTAMPTZ,
     updated_at      TIMESTAMPTZ,
     PRIMARY KEY (order_id)
-) WITH (
-    connector = 'postgres-cdc',
-    hostname = 'postgres',
-    port = '5432',
-    username = '${POSTGRES_USER}',
-    password = '${POSTGRES_PASSWORD}',
-    database.name = '${POSTGRES_DB}',
-    schema.name = 'public',
-    table.name = 'orders',
-    slot.name = 'rw_cdc_slot'
-);
+) FROM pg_cdc_source TABLE 'public.orders';
 
 -- -----------------------------------------------------------------------------
 -- 3. RisingWave Sink to Iceberg via Lakekeeper REST Catalog
 -- -----------------------------------------------------------------------------
+
+-- Run sink backfill asynchronously to avoid blocking the session on large tables
+SET BACKGROUND_DDL = true;
 
 CREATE SINK IF NOT EXISTS orders_iceberg_sink
 FROM orders_source
@@ -61,6 +66,7 @@ WITH (
     connector = 'iceberg',
     type = 'upsert',
     primary_key = 'order_id',
+    force_compaction = 'true',
     catalog.type = 'rest',
     catalog.uri = 'http://lakekeeper:8181/catalog',
     catalog.warehouse = 's3://${S3_BUCKET}/warehouse',

@@ -30,6 +30,8 @@ up: env ## Start local full stack with MinIO emulation
 	docker compose --env-file $(ENV_LOCAL) -f docker-compose.yml up -d
 	@echo "Waiting for services to become healthy..."
 	@docker compose ps
+	@echo "Ensuring Lakekeeper warehouse (browser-reachable S3 endpoint for UI previews)..."
+	@python3 scripts/manage_pipeline.py ensure-warehouse || true
 
 .PHONY: down
 down: ## Stop local data stack
