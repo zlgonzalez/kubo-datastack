@@ -31,3 +31,18 @@ If no `.codegraph/` directory exists,run `codegraph init`. Run `codegraph sync` 
 # Installed Skills
 
 Before planning, writing tests, or implementing domain-specific work, check installed skills in `.agent/skills/` or `.agents/skills/` (or the active assistant's skills directory) for any skill whose description matches the task (for example, `risingwave`, `risingwave-best-practices`, `stitch-replicator`, `ai-service-annotator`). Read every matching `SKILL.md` and follow its rules and referenced docs before designing or writing code.
+
+# Open Feature Spec Synchronization (NON-NEGOTIABLE)
+
+Before merging or archiving (for example, distilling via `/speckit.blueprint-index.distill`) any branch with an open feature spec under `specs/<feature>/`, every surgical or out-of-band code change made during implementation, debugging, or review **MUST** be reflected back into the open feature's `spec.md` (and `plan.md`, `data-model.md`, `contracts/`, or `tasks.md` when affected).
+
+- **No silent drift:** Never merge or archive a feature when the implemented behavior, interfaces, edge cases, constraints, or data models diverge from its open `spec.md`.
+- **Update in the same branch:** Whenever a surgical code change alters behavior, constraints, edge cases, or contracts, update the currently open feature spec before merging and archiving.
+- **Pre-merge verification:** Confirm the open feature spec accurately reflects the final code diff before merging and archiving.
+
+## Canonical Spec-Code Synchronization (Mandatory)
+
+1. **Canonical Sources of Truth:** `.specify/memory/blueprint.md` is the canonical architectural map ("How") and `specs/000-product-baseline/spec.md` is the canonical behavioral baseline ("What"). Consult both before designing new features or modifying existing domains.
+2. **Standard Feature Entry:** Start new features with `/speckit.specify` in `specs/<###-feature>/` so existing Spec Kit workflows remain intact.
+3. **Surgical Edit Lockstep:** Whenever a prompt requests a behavioral, contract, data-model, or architectural change outside `/speckit.implement`, locate the active branch's `specs/<###-feature>/` folder (or `specs/000-product-baseline/` if patching a baseline domain directly) and update `spec.md`, `plan.md`, and `contracts/` in the **same turn** as the code change. Preserve existing `FR-###` IDs.
+4. **Pre-Merge Canonical Rollup:** Before merging any feature branch, run `/speckit.blueprint-index.distill` on the active feature folder, fold added/modified behavioral requirements into `specs/000-product-baseline/spec.md`, and confirm `.specify/extensions/blueprint-index/scripts/bash/blueprint-state.sh check` exits 0 with zero drift.

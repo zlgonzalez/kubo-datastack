@@ -1,0 +1,159 @@
+# Product Baseline Specification: kubo-datastack
+
+**Status**: Canonical Behavioral Baseline (Living Document)  
+**Scope**: Shipped behavior of the PostgreSQL CDC → RisingWave → Apache Iceberg (Lakekeeper) data stack.  
+**Companion Architecture Map**: See `.specify/memory/blueprint.md` for subsystem ownership, file locations, and dependency edges.
+
+---
+
+## Actors & Roles
+
+- **Platform Operator**: Provisions, starts, stops, cleans, monitors, and compacts the data stack in local or cloud environments.
+- **Application Engineer**: Registers, lists, synchronizes, or deregisters PostgreSQL application tables in the CDC-to-Iceberg pipeline and runs verification workloads.
+- **Analytics Consumer**: Queries real-time materialized views in RisingWave, previews tables in the Lakekeeper UI, or runs analytical queries against compacted Apache Iceberg tables in S3-compatible storage.
+
+---
+
+## Domain 1: Stack Provisioning & Deployment Modes
+
+### Functional Requirements
+
+- **FR-001 (Local Stack Provisioning)**: The system MUST support a local deployment mode that provisions PostgreSQL (with logical WAL replication enabled), MinIO S3-compatible object storage, an idempotent object-storage bucket initializer, Lakekeeper catalog database migration and REST catalog service, RisingWave standalone streaming engine, a dedicated RisingWave Iceberg compactor node, and a scheduled compaction daemon.
+- **FR-002 (Cloud Stack Provisioning)**: The system MUST support a cloud deployment mode that omits local MinIO emulation and connects Lakekeeper, RisingWave, and the compactor directly to an external S3-compatible object store using configured credentials, region, endpoint, and path-style access settings.
+- **FR-003 (Environment Bootstrapping)**: When starting the local stack without a local environment configuration file, the system MUST initialize one from the local example defaults before launching services.
+- **FR-004 (Catalog Database & Bucket Readiness)**: On initial startup, PostgreSQL MUST provision a dedicated `lakekeeper` database for catalog metadata, and in local mode the bucket initializer MUST wait until object storage reports live before idempotently creating the configured warehouse bucket.
+- **FR-005 (MicroVM Resource & CDC Readiness)**: PostgreSQL MUST start configured for logical replication (`wal_level = logical`, up to 10 WAL senders and 10 replication slots) within MicroVM-appropriate memory bounds, and RisingWave MUST run with periodic streaming checkpoints (10s default, 1s minimum) and barrier reads enabled for batch queries.
+- **FR-006 (Teardown & Volume Cleanup)**: Operators MUST be able to stop services non-destructively (preserving volumes) or perform a full clean teardown that stops containers and removes local data volumes and orphaned services.
+
+### Acceptance Scenarios
+
+- **Scenario 1.1 — Local Startup with Fresh Environment**
+  - **Given** no local `.env` configuration exists and no containers are running,
+  - **When** the Platform Operator starts the local stack,
+  - **Then** default local environment settings are created, all local services start with resource limits, the `lakekeeper` database and S3 warehouse bucket are provisioned idempotently, and the Lakekeeper warehouse bootstrap is triggered.
+- **Scenario 1.2 — Cloud Startup**
+  - **Given** cloud S3 credentials and PostgreSQL credentials are configured,
+  - **When** the Platform Operator starts the cloud stack,
+  - **Then** PostgreSQL, Lakekeeper, RisingWave, and the compactors start without provisioning a local MinIO service.
+
+---
+
+## Domain 2: Iceberg Catalog & Warehouse Bootstrapping
+
+### Functional Requirements
+
+- **FR-007 (Idempotent Lakekeeper Bootstrap)**: Before registering tables or upon local stack startup, the system MUST idempotently bootstrap the Lakekeeper catalog service (accepting terms of use) and ensure the configured warehouse exists.
+- **FR-008 (Warehouse Readiness Polling)**: When invoked as a standalone warehouse-ensure operation during stack startup, the system MUST poll the Lakekeeper health endpoint for up to 60 seconds (at 2-second intervals) before attempting bootstrap, and MUST exit gracefully with a notice if Lakekeeper remains unreachable.
+- **FR-009 (Browser-Reachable Storage Profile Reconciliation)**: When configuring or reconciling a Lakekeeper S3 warehouse profile, the system MUST store the configured browser-reachable S3 endpoint (`LAKEKEEPER_S3_ENDPOINT`, falling back to `S3_ENDPOINT`). When targeting MinIO, the system MUST enable STS-vended credentials (`sts-enabled = true`) and set storage flavor to `minio` so in-browser Lakekeeper UI previews (DuckDB-WASM) can read Iceberg metadata and data files without CORS or remote-signing failures; otherwise it MUST use the `aws` flavor.
+- **FR-010 (MinIO CORS Support)**: In local mode, MinIO MUST expose CORS headers (`MINIO_API_CORS_ALLOW_ORIGIN`, defaulting to `*`) and a network alias matching the browser-reachable S3 host (`minio.localhost` by default) so both containers and host browsers resolve the same endpoint URL.
+
+### Acceptance Scenarios
+
+- **Scenario 2.1 — Reconciling an Existing MinIO Warehouse**
+  - **Given** a Lakekeeper warehouse already exists with a container-only endpoint or `sts-enabled = false`,
+  - **When** warehouse bootstrap runs against a MinIO target,
+  - **Then** the warehouse storage profile is updated via the management API to the browser-reachable endpoint with `sts-enabled = true` and `flavor = "minio"`.
+
+---
+
+## Domain 3: Dynamic CDC Pipeline Management
+
+### Functional Requirements
+
+- **FR-011 (CDC Publication Bootstrap)**: Pipeline initialization MUST idempotently create the PostgreSQL logical publication `pg_cdc_publication` and then auto-synchronize all eligible user tables across all non-system schemas.
+- **FR-012 (Shared CDC Source)**: Before creating any per-table CDC ingestion table, the system MUST idempotently create a shared RisingWave `postgres-cdc` source (`pg_cdc_source`) bound to logical replication slot `rw_cdc_slot` and publication `pg_cdc_publication`.
+- **FR-013 (Schema Introspection & Primary Key Requirement)**: Registering a table MUST introspect its columns, PostgreSQL data types, and primary key constraints from `information_schema`. Registration MUST fail with an error if the table does not exist or has no `PRIMARY KEY` defined.
+- **FR-014 (PostgreSQL-to-RisingWave Type Mapping)**: The system MUST map standard PostgreSQL scalar, temporal, binary, and JSON types (`varchar`/`text`/`char`/`uuid`/`citext` → `VARCHAR`, `int2`/`smallserial` → `SMALLINT`, `int4`/`serial` → `INT`, `int8`/`bigserial` → `BIGINT`, `numeric`/`decimal` → `NUMERIC`, `real`/`float4` → `REAL`, `double precision`/`float8` → `DOUBLE PRECISION`, `bool`/`boolean` → `BOOLEAN`, `date` → `DATE`, `time` → `TIME`, `timestamp` → `TIMESTAMP`, `timestamptz` → `TIMESTAMPTZ`, `json`/`jsonb` → `JSONB`, `bytea` → `BYTEA`) and MUST fall back to `VARCHAR` for any unrecognized PostgreSQL type.
+- **FR-015 (Table Replication Identity & Publication Membership)**: Registering a table MUST set `REPLICA IDENTITY FULL` on the PostgreSQL table and add it to `pg_cdc_publication` (ignoring already-in-publication notices).
+- **FR-016 (Deterministic Pipeline Object Naming)**: For tables in the `public` schema, created pipeline objects MUST be named `<table>_source` (RisingWave CDC table), `<table>_iceberg_sink` (RisingWave sink), and `<table>_lakehouse` (Iceberg table in namespace `lakehouse`). For tables in any non-`public` schema `<schema>`, object names MUST be prefixed with `<schema>_` (`<schema>_<table>_source`, `<schema>_<table>_iceberg_sink`, `<schema>_<table>_lakehouse`).
+- **FR-017 (Upsert Iceberg Sink Provisioning)**: Registering a table MUST idempotently create an Iceberg `upsert` sink from the RisingWave CDC source table into the Lakekeeper REST catalog with `primary_key` set to the introspected primary key columns, `force_compaction = 'true'`, and `create_table_if_not_exists = 'true'`.
+- **FR-018 (Background DDL & Parallelism Controls)**: Sink creation MUST execute with `SET BACKGROUND_DDL = true` by default (controllable via `RW_BACKGROUND_DDL` or a `--no-background-ddl` flag to wait synchronously for backfill), and table/sink creation MUST apply `SET streaming_parallelism = <n>` when explicitly configured via environment or CLI option.
+- **FR-019 (Multi-Schema Discovery & System Exclusions)**: Auto-synchronization (`sync-all`) and listing (`list-tables`) MUST accept a single schema name, a comma-separated list of schemas, or `all` (all non-system PostgreSQL namespaces excluding `pg_*`, `information_schema`, `rw_catalog`, and `lakekeeper`). Within target schemas, discovery MUST exclude `pg_*`, `sql_*`, and `_sqlx_*` tables, and in `public` MUST additionally exclude Lakekeeper internal catalog tables. During `sync-all`, tables that fail registration (such as tables without primary keys) MUST be skipped with a warning rather than aborting remaining tables.
+- **FR-020 (Pipeline Status Listing)**: Listing tables MUST display each discovered candidate table alongside whether it is currently a member of `pg_cdc_publication` (`YES`/`NO`) and its corresponding RisingWave source table and Iceberg sink identifiers. `[NEEDS CLARIFICATION: list-tables currently queries rw_catalog.rw_tables and rw_catalog.rw_sinks to compute existence flags, but prints the expected RisingWave object names rather than YES/NO existence indicators.]`
+- **FR-021 (Table Deregistration)**: Deregistering a table MUST drop its RisingWave Iceberg sink (`IF EXISTS`), drop its RisingWave CDC source table (`IF EXISTS`), and remove the table from `pg_cdc_publication` (`IF EXISTS`), preserving existing Iceberg data in object storage.
+
+### Acceptance Scenarios
+
+- **Scenario 3.1 — Registering a Valid Application Table**
+  - **Given** a PostgreSQL table `public.products` exists with a primary key,
+  - **When** the Application Engineer registers `products`,
+  - **Then** PostgreSQL sets `REPLICA IDENTITY FULL` and adds `public.products` to `pg_cdc_publication`, and RisingWave creates `products_source` and `products_iceberg_sink` targeting Iceberg table `lakehouse.products_lakehouse`.
+- **Scenario 3.2 — Rejecting a Table Without a Primary Key**
+  - **Given** a PostgreSQL table `public.audit_log` has no `PRIMARY KEY`,
+  - **When** the Application Engineer attempts to register `audit_log`,
+  - **Then** registration fails with a validation error stating that CDC Iceberg upsert requires a primary key.
+- **Scenario 3.3 — Auto-Sync Across Schemas with Partial Failures**
+  - **Given** multiple user schemas exist and one table lacks a primary key,
+  - **When** the Application Engineer runs `sync-all --schema all`,
+  - **Then** the invalid table is skipped with a warning and all remaining valid user tables are registered without touching PostgreSQL or Lakekeeper system tables.
+- **Scenario 3.4 — Deregistering a Table**
+  - **Given** `public.orders` is registered in the pipeline,
+  - **When** the Application Engineer drops `orders` from the pipeline,
+  - **Then** `orders_iceberg_sink` and `orders_source` are removed from RisingWave and `public.orders` is removed from `pg_cdc_publication`.
+
+---
+
+## Domain 4: Iceberg Compaction & Maintenance
+
+### Functional Requirements
+
+- **FR-022 (Two-Stage Compaction Cycle)**: Running a compaction cycle MUST execute two stages in order:
+  1. **RisingWave Sink Vacuum**: Discover active Iceberg sinks (or target a specific sink/table) and run `VACUUM FULL <sink>`. If RisingWave reports that no dedicated Iceberg compactor is available, the runner MUST automatically fall back to `VACUUM <sink>` for manifest rewrite and snapshot expiration.
+  2. **Catalog-Wide Lakekeeper Compaction & Delete-File Cleanup**: Inspect tables across all namespaces in the Lakekeeper warehouse (or a specified target table matching either exact name or `<name>_lakehouse`, optionally namespace-qualified) and compact any table that has more than 1 data file, any delete files, or any delete manifests.
+- **FR-023 (Merge-on-Read Overwrite & Counter Cleanup)**: When compacting a Lakekeeper table, the system MUST read the current spec-correct live rows via Merge-on-Read (applying all position and equality deletes), align column types to the Iceberg table's exact schema, atomically overwrite the table into a single clean data file with zero delete files, and record `removed-delete-files`, `removed-position-deletes`, and `removed-equality-deletes` snapshot properties when non-zero stale counters exist.
+- **FR-024 (Snapshot Expiration)**: After compaction (or whenever a table has more than 1 snapshot), the Lakekeeper compactor MUST expire historical snapshots older than the current UTC timestamp so only the latest clean snapshot remains. `[NEEDS CLARIFICATION: Environment templates define RETENTION_DAYS=7, but current snapshot expiration expires all snapshots older than now(UTC) without applying RETENTION_DAYS.]`
+- **FR-025 (Container-Safe Storage Endpoint Override)**: When running compaction inside a container where Lakekeeper vends a browser-only S3 endpoint (such as `minio.localhost`), the compactor MUST override Iceberg FileIO to use the container-reachable S3 endpoint.
+- **FR-026 (Dry-Run & Failure Reporting)**: The Lakekeeper compactor MUST support a `--dry-run` mode that reports tables needing maintenance without modifying snapshots, and MUST report a summary of compacted, skipped, and failed tables, exiting non-zero if any table fails or an explicitly targeted table is not found.
+- **FR-027 (Scheduled Compaction Daemon)**: The compactor container MUST persist runtime connection and S3 environment variables for cron jobs and execute the compaction runner on a configurable cron schedule (`COMPACT_CRON`, defaulting to hourly `0 * * * *` in local mode and every 2 hours `0 */2 * * *` in cloud mode).
+- **FR-028 (Telemetry Compaction Shortcut)**: The dedicated telemetry compaction command MUST vacuum `iceberg_telemetry_sink` and/or `telemetry_telemetry_event_staging_iceberg_sink` when present, and MUST delegate to the general compaction runner if neither telemetry sink exists.
+
+### Acceptance Scenarios
+
+- **Scenario 4.1 — Full Compaction with Fallback**
+  - **Given** active RisingWave Iceberg sinks exist and the dedicated RisingWave Iceberg compactor node is unavailable,
+  - **When** the Platform Operator triggers compaction,
+  - **Then** RisingWave falls back from `VACUUM FULL` to `VACUUM` for each sink, and Lakekeeper compaction subsequently rewrites dirty tables into 1 data file with 0 delete files and expires obsolete snapshots.
+- **Scenario 4.2 — Skipping Already-Clean Tables**
+  - **Given** an Iceberg table has 1 data file, 0 delete files, 0 delete manifests, and 1 snapshot,
+  - **When** the Lakekeeper compactor runs,
+  - **Then** the table is skipped without creating a new snapshot.
+
+---
+
+## Domain 5: Telemetry Streaming & Analytics Pipeline
+
+### Functional Requirements
+
+- **FR-029 (Watermarked Telemetry Ingestion)**: The declarative telemetry streaming pipeline MUST ingest `telemetry.telemetry_event_staging` from `pg_cdc_source` keyed by `event_id`, with an event-time watermark `received_at - INTERVAL '1 MINUTE' WITH TTL` to enable bounded-state window closing and state eviction.
+- **FR-030 (5-Minute Error Spike Aggregation)**: The pipeline MUST maintain a materialized view (`mv_error_spikes_5m`) aggregating `CRASH_AND_EXCEPTIONS` events into 5-minute tumbling windows by `(window_start, window_end, app_version, event_name)` computing `total_errors`, `distinct_traces`, and `impacted_device_models`, emitting results via `EMIT ON WINDOW CLOSE`, and indexed on `(app_version, window_start)`.
+- **FR-031 (5-Minute Network Latency Percentiles)**: The pipeline MUST maintain a materialized view (`mv_network_p95_5m`) aggregating `NETWORK_TRACING` events into 5-minute tumbling windows by `(window_start, window_end, route_pattern, http_status)` computing `request_count`, `p50_duration_ms`, `p95_duration_ms`, and `p99_duration_ms`, emitting results via `EMIT ON WINDOW CLOSE`, and indexed on `(route_pattern, window_start)`.
+- **FR-032 (Append-Only Telemetry Iceberg Sink)**: The pipeline MUST stream telemetry events to Iceberg table `telemetry.events` in the Lakekeeper `lakehouse` warehouse via an `append-only` sink (`force_append_only = 'true'`, `snapshot = 'false'`) to prevent replaying historical rows as duplicates if the sink is recreated against an already-populated Iceberg table.
+
+### Acceptance Scenarios
+
+- **Scenario 5.1 — Telemetry Streaming Window Closure**
+  - **Given** `CRASH_AND_EXCEPTIONS` and `NETWORK_TRACING` events arrive in `telemetry.telemetry_event_staging` and watermarks advance past a 5-minute window boundary plus the 1-minute lag,
+  - **When** an Analytics Consumer queries `mv_error_spikes_5m` and `mv_network_p95_5m`,
+  - **Then** finalized per-window error counts and P50/P95/P99 latency metrics are returned.
+
+---
+
+## Domain 6: Observability, Example Workload & Reconciliation Verification
+
+### Functional Requirements
+
+- **FR-033 (Stack Health Inspection)**: The health check command MUST report (1) container status, (2) PostgreSQL logical replication slots (`slot_name`, `plugin`, `slot_type`, `active`, `wal_status`), (3) HTTP status code of the Lakekeeper `/catalog/v1/config` endpoint for the configured warehouse, and (4) the multi-schema dynamic pipeline registration matrix.
+- **FR-034 (Example E-Commerce Workload)**: The example workload MUST idempotently create `public.customers`, `public.orders`, and `public.order_items` (with primary keys and cascading foreign key from `order_items` to `orders`), synchronize them into RisingWave CDC and Iceberg sinks, and execute inserts (`ON CONFLICT` upserts), updates (`ord-002`, `ord-004`), and a cascading delete (`ord-009`) to exercise insert, update, and delete CDC propagation.
+- **FR-035 (Multi-Table Row-Count Reconciliation)**: The reconciliation test MUST dynamically discover every table in `pg_cdc_publication`, verify its corresponding RisingWave source table exists, poll RisingWave for up to 15 seconds per table until row counts match PostgreSQL, and exit 0 only when 100% of registered tables reconcile (or when no tables are registered).
+- **FR-036 (Telemetry & Partition-Pruning Verification)**: The stack MUST provide verification checks to query row counts of `mv_error_spikes_5m` and `mv_network_p95_5m` in RisingWave and to inspect `EXPLAIN` output in DuckDB for Iceberg scan partition pruning on `telemetry/events`.
+
+### Acceptance Scenarios
+
+- **Scenario 6.1 — End-to-End Reconciliation After Seed Workload**
+  - **Given** the stack is running and initialized,
+  - **When** the Application Engineer runs the example seed workload followed by the reconciliation test,
+  - **Then** PostgreSQL and RisingWave report identical row counts across `public.customers` (5), `public.orders` (9 after deleting `ord-009`), and `public.order_items` (9 after cascading delete) within 15 seconds, and the test exits 0.
+- **Scenario 6.2 — Missing RisingWave Source Table Detected**
+  - **Given** a table is in `pg_cdc_publication` without a corresponding RisingWave source table,
+  - **When** the reconciliation test runs,
+  - **Then** the test reports the missing RisingWave source table and exits non-zero.
