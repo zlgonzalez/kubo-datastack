@@ -32,6 +32,12 @@ up: env ## Start local full stack with MinIO emulation
 	@docker compose ps
 	@echo "Ensuring Lakekeeper warehouse (browser-reachable S3 endpoint for UI previews)..."
 	@python3 scripts/manage_pipeline.py ensure-warehouse || true
+	@echo "Ensuring managed LanceDB storage..."
+	@if python3 -c "import lancedb, pyarrow" >/dev/null 2>&1; then \
+		python3 scripts/manage_lancedb.py ensure-storage || true; \
+	else \
+		docker compose exec -T compactor python3 /scripts/manage_lancedb.py ensure-storage || true; \
+	fi
 
 .PHONY: down
 down: ## Stop local data stack
@@ -97,6 +103,73 @@ status: ## Check health and replication status across stack components
 test: init seed-example ## Run end-to-end multi-table row reconciliation test
 	@echo "Running end-to-end data reconciliation test..."
 	./scripts/test_reconciliation.sh
+
+.PHONY: lancedb-ensure
+lancedb-ensure: ## Idempotently provision and verify managed LanceDB storage
+	@if python3 -c "import lancedb, pyarrow" >/dev/null 2>&1; then \
+		python3 scripts/manage_lancedb.py ensure-storage; \
+	else \
+		docker compose exec -T compactor python3 /scripts/manage_lancedb.py ensure-storage; \
+	fi
+
+.PHONY: lancedb-list
+lancedb-list: ## List managed LanceDB tables with row counts and index status
+	@if python3 -c "import lancedb, pyarrow" >/dev/null 2>&1; then \
+		python3 scripts/manage_lancedb.py list-tables; \
+	else \
+		docker compose exec -T compactor python3 /scripts/manage_lancedb.py list-tables; \
+	fi
+
+.PHONY: lancedb-create
+lancedb-create: ## Create managed LanceDB table from JSON schema (Usage: make lancedb-create SCHEMA=examples/lancedb/sample_documents.schema.json)
+	@if [ -z "$(SCHEMA)" ] || [ "$(SCHEMA)" = "all" ]; then \
+		echo "ERROR: SCHEMA path is required. Usage: make lancedb-create SCHEMA=examples/lancedb/sample_documents.schema.json"; \
+		exit 1; \
+	fi
+	@if python3 -c "import lancedb, pyarrow" >/dev/null 2>&1; then \
+		python3 scripts/manage_lancedb.py create-table --schema $(SCHEMA); \
+	else \
+		SCHEMA_PATH="$(SCHEMA)"; \
+		case "$${SCHEMA_PATH}" in examples/*) SCHEMA_PATH="/$${SCHEMA_PATH}" ;; esac; \
+		docker compose exec -T compactor python3 /scripts/manage_lancedb.py create-table --schema "$${SCHEMA_PATH}"; \
+	fi
+
+.PHONY: lancedb-inspect
+lancedb-inspect: ## Inspect managed LanceDB table schema and indexes (Usage: make lancedb-inspect TABLE=my_table)
+	@if [ -z "$(TABLE)" ]; then \
+		echo "ERROR: TABLE is required. Usage: make lancedb-inspect TABLE=<table_name>"; \
+		exit 1; \
+	fi
+	@if python3 -c "import lancedb, pyarrow" >/dev/null 2>&1; then \
+		python3 scripts/manage_lancedb.py inspect-table --table $(TABLE); \
+	else \
+		docker compose exec -T compactor python3 /scripts/manage_lancedb.py inspect-table --table $(TABLE); \
+	fi
+
+.PHONY: lancedb-compact
+lancedb-compact: ## Compact managed LanceDB tables and prune old versions (Optional: TABLE=my_table)
+	@if python3 -c "import lancedb, pyarrow" >/dev/null 2>&1; then \
+		if [ -n "$(TABLE)" ]; then python3 scripts/manage_lancedb.py compact-table --table $(TABLE); else python3 scripts/manage_lancedb.py compact-table; fi; \
+	else \
+		if [ -n "$(TABLE)" ]; then docker compose exec -T compactor python3 /scripts/manage_lancedb.py compact-table --table $(TABLE); else docker compose exec -T compactor python3 /scripts/manage_lancedb.py compact-table; fi; \
+	fi
+
+.PHONY: lancedb-drop
+lancedb-drop: ## Drop a managed LanceDB table (Usage: make lancedb-drop TABLE=my_table)
+	@if [ -z "$(TABLE)" ]; then \
+		echo "ERROR: TABLE is required. Usage: make lancedb-drop TABLE=<table_name>"; \
+		exit 1; \
+	fi
+	@if python3 -c "import lancedb, pyarrow" >/dev/null 2>&1; then \
+		python3 scripts/manage_lancedb.py drop-table --table $(TABLE); \
+	else \
+		docker compose exec -T compactor python3 /scripts/manage_lancedb.py drop-table --table $(TABLE); \
+	fi
+
+.PHONY: test-lancedb
+test-lancedb: ## Run end-to-end LanceDB lifecycle, hybrid search, and compaction test
+	@echo "Running end-to-end LanceDB verification test..."
+	./scripts/test_lancedb.sh
 
 .PHONY: logs
 logs: ## Tail stack logs

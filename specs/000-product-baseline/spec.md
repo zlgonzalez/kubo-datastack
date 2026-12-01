@@ -142,7 +142,7 @@
 
 ### Functional Requirements
 
-- **FR-033 (Stack Health Inspection)**: The health check command MUST report (1) container status, (2) PostgreSQL logical replication slots (`slot_name`, `plugin`, `slot_type`, `active`, `wal_status`), (3) HTTP status code of the Lakekeeper `/catalog/v1/config` endpoint for the configured warehouse, and (4) the multi-schema dynamic pipeline registration matrix.
+- **FR-033 (Stack Health Inspection)**: The health check command MUST report (1) container status, (2) PostgreSQL logical replication slots (`slot_name`, `plugin`, `slot_type`, `active`, `wal_status`), (3) HTTP status code of the Lakekeeper `/catalog/v1/config` endpoint for the configured warehouse, (4) the multi-schema dynamic pipeline registration matrix, and (5) managed LanceDB storage reachability and table/index inventory.
 - **FR-034 (Example E-Commerce Workload)**: The example workload MUST idempotently create `public.customers`, `public.orders`, and `public.order_items` (with primary keys and cascading foreign key from `order_items` to `orders`), synchronize them into RisingWave CDC and Iceberg sinks, and execute inserts (`ON CONFLICT` upserts), updates (`ord-002`, `ord-004`), and a cascading delete (`ord-009`) to exercise insert, update, and delete CDC propagation.
 - **FR-035 (Multi-Table Row-Count Reconciliation)**: The reconciliation test MUST dynamically discover every table in `pg_cdc_publication`, verify its corresponding RisingWave source table exists, poll RisingWave for up to 15 seconds per table until row counts match PostgreSQL, and exit 0 only when 100% of registered tables reconcile (or when no tables are registered).
 - **FR-036 (Telemetry & Partition-Pruning Verification)**: The stack MUST provide verification checks to query row counts of `mv_error_spikes_5m` and `mv_network_p95_5m` in RisingWave and to inspect `EXPLAIN` output in DuckDB for Iceberg scan partition pruning on `telemetry/events`.
@@ -157,3 +157,26 @@
   - **Given** a table is in `pg_cdc_publication` without a corresponding RisingWave source table,
   - **When** the reconciliation test runs,
   - **Then** the test reports the missing RisingWave source table and exits non-zero.
+
+---
+
+## Domain 7: Managed LanceDB Vector & Multimodal Store
+
+### Functional Requirements
+
+- **FR-037 (Isolated LanceDB Bucket Bootstrap)**: Stack initialization MUST idempotently provision and verify a dedicated managed LanceDB bucket (`LANCEDB_BUCKET`, default `lancedb`, isolated from Apache Iceberg's `S3_BUCKET` `warehouse`) across local MinIO and cloud S3 configurations, failing fast if `LANCEDB_BUCKET == S3_BUCKET` or if object storage is unreachable.
+- **FR-038 (Declarative JSON Schema Table Lifecycle)**: The stack MUST provide a domain-agnostic operational CLI (`manage_lancedb.py` and `make lancedb-*` targets with automatic `compactor`-container fallback) to create/register tables from portable declarative JSON schema files (strictly validating field types, vector dimensions `1..65536`, and rejecting unknown properties with exit code `2`), list tables, inspect schemas/row counts/versions/indexes, and drop tables without hardcoding any consumer domain schemas.
+- **FR-039 (Vector & BM25 Indexing)**: The operational CLI MUST support idempotent creation and refresh of full-text (BM25) and vector similarity indexes (`cosine`, `l2`, `dot`), deterministically falling back to flat scan with a warning and exit code `0` when table row count is below the IVF_PQ training threshold (`256`).
+- **FR-040 (Unified Scheduled & On-Demand LanceDB Compaction)**: The compactor daemon and `run_compaction.sh` MUST compact managed LanceDB fragments and prune versions older than `LANCEDB_RETENTION_DAYS` (default `7`, `delete_unverified=False`) alongside Apache Iceberg compaction with isolated step/table error handling, concurrent-write safety, and secure `0600` shell-escaped `/etc/compactor.env` persistence supporting cloud IAM/STS (`AWS_SESSION_TOKEN`).
+- **FR-041 (Direct-Access Consumer Contract & E2E Verification)**: The stack MUST expose a standardized direct-access configuration contract (`LANCEDB_URI`, `LANCEDB_BUCKET`, `S3_ENDPOINT`, `S3_REGION`, `S3_PATH_STYLE_ACCESS`, `LANCEDB_ALLOW_HTTP`, `AWS_*`) and an automated end-to-end verification suite (`make test-lancedb`) using a domain-agnostic example schema (`examples/lancedb/`) covering bootstrap, multi-batch writes, vector/FTS/hybrid retrieval, compaction with concurrent reads, and cleanup.
+
+### Acceptance Scenarios
+
+- **Scenario 7.1 — Domain-Agnostic LanceDB Lifecycle & Hybrid Search**
+  - **Given** `kubo-datastack` is running with `minio-init` and `compactor`,
+  - **When** an operator or CI runs `make test-lancedb`,
+  - **Then** storage is verified, `sample_documents` is created from its declarative JSON schema, multi-batch rows are ingested and indexed, vector + FTS + hybrid queries return expected matches, compaction preserves live row counts under concurrent reads, and cleanup drops the table with exit code `0`.
+- **Scenario 7.2 — Bucket Isolation & Schema Validation Guardrails**
+  - **Given** a configuration where `LANCEDB_BUCKET == S3_BUCKET` OR a declarative JSON schema with missing vector `dimension` or unknown keys,
+  - **When** bootstrap or `create-table` runs,
+  - **Then** bootstrap fails non-zero protecting the Iceberg `warehouse` bucket, and invalid schemas exit with code `2`.

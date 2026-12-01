@@ -23,6 +23,10 @@ if [ -f /etc/compactor.env ]; then
 fi
 
 TARGET_TABLE="${1:-}"
+if [ -n "${TARGET_TABLE}" ] && [[ ! "${TARGET_TABLE}" =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,63}(\.[a-zA-Z][a-zA-Z0-9_-]{0,63})?$ ]]; then
+    echo "Error: Invalid TARGET_TABLE identifier '${TARGET_TABLE}'." >&2
+    exit 1
+fi
 RW_HOST="${RISINGWAVE_HOST:-localhost}"
 RW_PORT="${RISINGWAVE_PORT:-4566}"
 RW_USER="${RISINGWAVE_USER:-root}"
@@ -69,10 +73,11 @@ echo "[$TIMESTAMP] [INFO] Starting RisingWave Iceberg Compaction Runner..."
 
 if [ -n "${TARGET_TABLE}" ]; then
     if [[ "${TARGET_TABLE}" == *_iceberg_sink ]]; then
-        SINKS="${TARGET_TABLE}"
+        CANDIDATE_SINK="${TARGET_TABLE}"
     else
-        SINKS="${TARGET_TABLE}_iceberg_sink"
+        CANDIDATE_SINK="${TARGET_TABLE}_iceberg_sink"
     fi
+    SINKS=$(query_risingwave "SELECT name FROM rw_catalog.rw_sinks WHERE name = '${CANDIDATE_SINK}' ORDER BY name;")
 else
     SINKS=$(query_risingwave "SELECT name FROM rw_catalog.rw_sinks WHERE name LIKE '%_iceberg_sink' OR definition ILIKE '%connector = ''iceberg''%' ORDER BY name;")
 fi
@@ -93,19 +98,40 @@ fi
 # Step 2: Run full Lakekeeper Iceberg compaction & dangling delete-file cleanup
 # across all tables in the catalog (also clears stale delete-file counters left
 # by RisingWave VACUUM FULL and compacts tables without active RisingWave sinks).
+STEP_FAILED=0
 echo "[*] Running Lakekeeper Iceberg compaction & delete-file cleanup..."
 LK_ARGS=()
 if [ -n "${TARGET_TABLE}" ]; then
     LK_ARGS=(--table "${TARGET_TABLE}")
 fi
 if [ -f /.dockerenv ] && command -v python3 >/dev/null 2>&1; then
-    python3 "${SCRIPT_DIR}/compact_lakekeeper.py" ${LK_ARGS[@]+"${LK_ARGS[@]}"}
+    python3 "${SCRIPT_DIR}/compact_lakekeeper.py" ${LK_ARGS[@]+"${LK_ARGS[@]}"} || STEP_FAILED=1
 else
     (
         cd "${ROOT_DIR}"
         docker compose exec -T compactor python3 /scripts/compact_lakekeeper.py ${LK_ARGS[@]+"${LK_ARGS[@]}"}
-    )
+    ) || STEP_FAILED=1
+fi
+
+# Step 3: Run managed LanceDB compaction & old-version cleanup
+# When TARGET_TABLE is provided, --skip-missing cleanly skips Iceberg-only tables.
+echo "[*] Running managed LanceDB compaction & version pruning..."
+LDB_ARGS=()
+if [ -n "${TARGET_TABLE}" ]; then
+    LDB_ARGS=(--table "${TARGET_TABLE}" --skip-missing)
+fi
+if [ -f /.dockerenv ] && command -v python3 >/dev/null 2>&1; then
+    python3 "${SCRIPT_DIR}/compact_lancedb.py" ${LDB_ARGS[@]+"${LDB_ARGS[@]}"} || STEP_FAILED=1
+else
+    (
+        cd "${ROOT_DIR}"
+        docker compose exec -T compactor python3 /scripts/compact_lancedb.py ${LDB_ARGS[@]+"${LDB_ARGS[@]}"}
+    ) || STEP_FAILED=1
 fi
 
 COMPLETED_TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+if [ "${STEP_FAILED}" -ne 0 ]; then
+    echo "[$COMPLETED_TIMESTAMP] [ERROR] Compaction cycle completed with errors." >&2
+    exit 1
+fi
 echo "[$COMPLETED_TIMESTAMP] [INFO] Compaction cycle complete."

@@ -71,7 +71,10 @@ jobs:
       - name: Run End-to-End Tests (make test)
         run: make test
 
-      - name: Run Iceberg Compaction Verification (make compact)
+      - name: Run Managed LanceDB Verification (make test-lancedb)
+        run: make test-lancedb
+
+      - name: Run Iceberg & LanceDB Compaction Verification (make compact)
         run: make compact
 
       - name: Check Stack Health Status (make status)
