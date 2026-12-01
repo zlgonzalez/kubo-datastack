@@ -71,7 +71,7 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## scripts
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `scripts/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=scripts sha=217681928341992a74e6cad892c09cc7415459bc -->
+<!-- blueprint:code path=scripts sha=7934359d73c742a2e544f046563f4f83b9304d13 -->
 
 Operational CLI, orchestration, compaction, health-check, and verification scripts managing the PostgreSQL CDC to RisingWave to Lakekeeper Iceberg pipeline. At a glance:
 

@@ -76,11 +76,14 @@ echo "=== [5/7] Verifying Vector + FTS + Hybrid Search & Table Inspection ==="
 run_seed verify --table "${SAMPLE_TABLE}"
 run_manage inspect-table --table "${SAMPLE_TABLE}"
 
-echo "=== [6/7] Running Compaction & Old-Version Pruning with Concurrent Read ==="
+echo "=== [6/7] Running Compaction with Concurrent Read & Old-Version Pruning ==="
 run_seed verify --table "${SAMPLE_TABLE}" &
 READ_PID=$!
-run_manage compact-table --table "${SAMPLE_TABLE}" --older-than-days 0
+run_manage compact-table --table "${SAMPLE_TABLE}" --older-than-days 7
 wait "${READ_PID}"
+READ_PID=""
+run_manage compact-table --table "${SAMPLE_TABLE}" --older-than-days 0
+run_seed verify --table "${SAMPLE_TABLE}"
 
 echo "=== [7/7] Dropping Sample Table & Verifying Cleanup ==="
 run_manage drop-table --table "${SAMPLE_TABLE}"
