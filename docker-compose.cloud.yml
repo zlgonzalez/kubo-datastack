@@ -1,6 +1,9 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    build:
+      context: ./docker/postgres
+      dockerfile: Dockerfile
+    image: datastack-postgres-age:16
     container_name: datastack-postgres-cloud
     restart: unless-stopped
     command: postgres -c config_file=/etc/postgresql/postgresql.conf
@@ -11,6 +14,7 @@ services:
     volumes:
       - ./config/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
       - ./docker/postgres/init-lakekeeper.sql:/docker-entrypoint-initdb.d/init-lakekeeper.sql:ro
+      - ./docker/postgres/init-context-engine.sql:/docker-entrypoint-initdb.d/init-context-engine.sql:ro
       - postgres_cloud_data:/var/lib/postgresql/data
     ports:
       - "${POSTGRES_PORT:-5432}:5432"

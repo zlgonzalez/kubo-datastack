@@ -171,6 +171,18 @@ test-lancedb: ## Run end-to-end LanceDB lifecycle, hybrid search, and compaction
 	@echo "Running end-to-end LanceDB verification test..."
 	./scripts/test_lancedb.sh
 
+.PHONY: context-engine-init
+context-engine-init: ## Initialize Context Engine database, Apache AGE graph, and read-only role
+	@echo "Initializing Context Engine database and Apache AGE..."
+	docker exec -i datastack-postgres psql -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-oltp} < ./docker/postgres/init-context-engine.sql || true
+
+.PHONY: context-engine-status
+context-engine-status: ## Check Apache AGE, extensions, and Context Engine readiness
+	./scripts/check_context_engine.sh
+
+.PHONY: test-age
+test-age: context-engine-status ## Smoke-test PostgreSQL 16 + Apache AGE + read-only role enforcement
+
 .PHONY: logs
 logs: ## Tail stack logs
 	docker compose logs -f --tail=100
