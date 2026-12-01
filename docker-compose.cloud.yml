@@ -152,8 +152,15 @@ services:
       S3_PATH_STYLE_ACCESS: ${S3_PATH_STYLE_ACCESS:-false}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      S3_BUCKET: ${S3_BUCKET:-warehouse}
+      LANCEDB_BUCKET: ${LANCEDB_BUCKET:-lancedb}
+      LANCEDB_URI: ${LANCEDB_URI:-}
+      LANCEDB_ALLOW_HTTP: ${LANCEDB_ALLOW_HTTP:-false}
+      LANCEDB_RETENTION_DAYS: ${LANCEDB_RETENTION_DAYS:-7}
     volumes:
       - ./scripts:/scripts:ro
+      - ./examples:/examples:ro
     deploy:
       resources:
         limits:

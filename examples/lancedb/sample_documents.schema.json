@@ -1,0 +1,15 @@
+{
+  "table_name": "sample_documents",
+  "description": "Domain-agnostic sample document table for verifying managed LanceDB lifecycle, hybrid search, and compaction.",
+  "fields": [
+    { "name": "id", "type": "string", "nullable": false },
+    { "name": "title", "type": "string", "nullable": false },
+    { "name": "category", "type": "string", "nullable": true },
+    { "name": "text", "type": "string", "nullable": false },
+    { "name": "vector", "type": "vector", "dimension": 8, "nullable": false }
+  ],
+  "indexes": [
+    { "kind": "fts", "column": "text", "replace": true },
+    { "kind": "vector", "column": "vector", "metric": "cosine", "replace": true }
+  ]
+}

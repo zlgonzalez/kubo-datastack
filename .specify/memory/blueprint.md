@@ -42,13 +42,13 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## docker
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `docker/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=docker sha=0fb3aa01c5fcc4ac1bdcd85f1ee92cd71a326c6a -->
+<!-- blueprint:code path=docker sha=acd5c39b5141c709259900159230d70b1afa7970 -->
 
 Custom container images and initialization hooks for scheduled Iceberg compaction, MinIO bucket bootstrapping, and Lakekeeper catalog database provisioning. At a glance:
 
-- **Compactor daemon image** — Builds a Python 3.12 image with `pyiceberg`, `pyarrow`, `duckdb` (`httpfs`/`iceberg` extensions), `psql`, and `cron`, writing runtime env vars to `/etc/compactor.env`.
-- **Compaction schedule** — Defaults to hourly execution of `/scripts/run_compaction.sh` via cron (overridable by `$COMPACT_CRON`).
-- **MinIO bucket bootstrap** — Alpine container that polls MinIO liveness and idempotently creates the `s3://${S3_BUCKET}` warehouse bucket.
+- **Compactor daemon image** — Builds a Python 3.12 image with `pyiceberg`, `pyarrow`, `duckdb` (`httpfs`/`iceberg` extensions), `lancedb`, `boto3`, `psql`, and `cron`, safely writing shell-escaped runtime env vars to `0600` `/etc/compactor.env` (preserving cloud IAM/STS).
+- **Compaction schedule** — Defaults to hourly execution of `/scripts/run_compaction.sh` via cron (overridable by validated `$COMPACT_CRON`).
+- **MinIO bucket bootstrap** — Alpine container that polls MinIO liveness (bounded retries), enforces `LANCEDB_BUCKET != S3_BUCKET`, and idempotently creates both `s3://${S3_BUCKET}` and `s3://${LANCEDB_BUCKET}`.
 - **Lakekeeper catalog DB** — PostgreSQL init SQL that creates the dedicated `lakekeeper` database for the Iceberg REST catalog.
 
 For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-001, FR-004, FR-027). Do not restate those details here — this section indexes the spec.
@@ -57,12 +57,13 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## examples
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `examples/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=examples sha=48926d602997df8bae59a113c8258ea315139341 -->
+<!-- blueprint:code path=examples sha=0f80352258ffa2e7ec6fcc7cd9561c411f171c2c -->
 
 Sample e-commerce OLTP schema and transactional mutation workload used to demonstrate and test end-to-end CDC ingestion and Iceberg synchronization. At a glance:
 
 - **Application schema** — Defines relational `public.customers`, `public.orders`, and `public.order_items` tables with primary keys and cascading foreign keys.
 - **Mutation workload** — Seeds rows with `ON CONFLICT` upserts, executes `UPDATE` statements, and deletes `ord-009` to exercise CDC insert, update, and delete propagation.
+- **LanceDB sample dataset** — `examples/lancedb/` provides a domain-agnostic declarative JSON schema (`sample_documents.schema.json`) and multi-batch seed/hybrid-search verifier (`seed_sample.py`).
 
 For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-034). Do not restate those details here — this section indexes the spec.
 ---
@@ -70,14 +71,15 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## scripts
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `scripts/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=scripts sha=5b97eabd9e2bf6e1167b38e485dce936b4b05fdd -->
+<!-- blueprint:code path=scripts sha=7934359d73c742a2e544f046563f4f83b9304d13 -->
 
 Operational CLI, orchestration, compaction, health-check, and verification scripts managing the PostgreSQL CDC to RisingWave to Lakekeeper Iceberg pipeline. At a glance:
 
 - **Dynamic pipeline manager** — Introspects PostgreSQL schemas, maps types (`PG_TO_RW_TYPE_MAP`), bootstraps the Lakekeeper warehouse, and manages `register-table`, `sync-all`, `list-tables`, `drop-table`, `compact-table`, and `ensure-warehouse`.
 - **Initialization & seeding** — `init_pipeline.sh` bootstraps the CDC publication and syncs all schemas; `seed_data.sh` applies the e-commerce schema, syncs RisingWave, and loads sample mutations.
-- **Iceberg compaction & cleanup** — `run_compaction.sh` vacuums active RisingWave Iceberg sinks then runs `compact_lakekeeper.py`, which reads live Merge-on-Read rows via DuckDB and commits clean PyIceberg `tbl.overwrite` snapshots plus snapshot expiration.
-- **Health & reconciliation tests** — `check_health.sh` inspects container status, `pg_replication_slots`, Lakekeeper HTTP health, and table sync matrix; `test_reconciliation.sh` verifies row-count parity across all `pg_cdc_publication` tables, alongside telemetry and DuckDB pruning checks.
+- **Iceberg & LanceDB compaction & cleanup** — `run_compaction.sh` vacuums active RisingWave Iceberg sinks, runs `compact_lakekeeper.py` for Iceberg compaction/expiration, and runs `compact_lancedb.py` for managed LanceDB fragment compaction and 7-day retention pruning (`delete_unverified=False`).
+- **Managed LanceDB CLI** — `manage_lancedb.py` provides domain-agnostic `ensure-storage`, `create-table` (declarative JSON schema), `list-tables`, `inspect-table`, `create-index`, `compact-table`, and `drop-table` subcommands with host/container fallback.
+- **Health & reconciliation tests** — `check_health.sh` inspects container status, `pg_replication_slots`, Lakekeeper HTTP health, table sync matrix, and managed LanceDB storage/tables; `test_reconciliation.sh` verifies row-count parity across all `pg_cdc_publication` tables, and `test_lancedb.sh` verifies end-to-end LanceDB lifecycle, hybrid search, and concurrent-read compaction.
 
 For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-007–FR-028, FR-033–FR-036). Do not restate those details here — this section indexes the spec.
 ---
