@@ -188,7 +188,7 @@
 
 ### Functional Requirements
 
-- **FR-042 (PostgreSQL 16 + Apache AGE Image & Preload)**: The PostgreSQL container image MUST ship PostgreSQL 16 with the Apache AGE extension installed and configured via `shared_preload_libraries = 'age'` in `config/postgres/postgresql.conf` while preserving `wal_level = logical` for CDC replication.
+- **FR-042 (PostgreSQL 16 + Apache AGE Image & Scoped Preload)**: The PostgreSQL container image MUST ship PostgreSQL 16 with the Apache AGE extension installed and preloaded specifically for the `context_engine` database via `ALTER DATABASE context_engine SET session_preload_libraries = 'age'` (avoiding cluster-wide `ProcessUtility_hook` interference with `lakekeeper` or `oltp` DDL) while preserving `wal_level = logical` for CDC replication.
 - **FR-043 (Idempotent Context Engine Database, Roles & AGE Graph Bootstrap)**: Database initialization (`docker/postgres/init-context-engine.sql`) MUST idempotently provision the `context_engine` database, the read-write role (`context_engine_rw`) with full ownership of `context_graph` and `ag_catalog` privileges, the strictly read-only role (`context_engine_ro`), and the `context_graph` Apache AGE graph; `scripts/check_context_engine.sh` (`make test-age`) MUST verify AGE readiness and query service health.
 
 ### Acceptance Scenarios

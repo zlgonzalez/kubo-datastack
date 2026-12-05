@@ -4,6 +4,8 @@
 SELECT 'CREATE DATABASE context_engine'
 WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'context_engine')\gexec
 
+ALTER DATABASE context_engine SET session_preload_libraries = 'age';
+
 \connect context_engine
 
 CREATE EXTENSION IF NOT EXISTS age;
