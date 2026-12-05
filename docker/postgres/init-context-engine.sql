@@ -41,9 +41,16 @@ BEGIN
 END
 $$;
 
--- Read-write role privileges (migrations, CocoIndex sync, ingestion, CLI)
+-- Read-write role privileges (migrations, CocoIndex sync, ingestion, CLI, Apache AGE graph writes)
 GRANT CONNECT, CREATE ON DATABASE context_engine TO context_engine_rw;
 GRANT USAGE ON SCHEMA ag_catalog TO context_engine_rw;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ag_catalog TO context_engine_rw;
+GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA ag_catalog TO context_engine_rw;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA ag_catalog TO context_engine_rw;
+ALTER SCHEMA context_graph OWNER TO context_engine_rw;
+ALTER TABLE context_graph._ag_label_vertex OWNER TO context_engine_rw;
+ALTER TABLE context_graph._ag_label_edge OWNER TO context_engine_rw;
+ALTER SEQUENCE context_graph._label_id_seq OWNER TO context_engine_rw;
 GRANT ALL PRIVILEGES ON SCHEMA public, context_graph, cocoindex_state, registry, graph_mirror, linkage, extraction, acl, query, eval TO context_engine_rw;
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public, context_graph, cocoindex_state, registry, graph_mirror, linkage, extraction, acl, query, eval TO context_engine_rw;
 GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public, context_graph, cocoindex_state, registry, graph_mirror, linkage, extraction, acl, query, eval TO context_engine_rw;
