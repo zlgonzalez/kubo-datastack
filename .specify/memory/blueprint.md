@@ -29,11 +29,11 @@
 ## config
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `config/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=config sha=2ae498647b6551446fe36e6c36b0533592036efe -->
+<!-- blueprint:code path=config sha=5d4e083c657f2514439707c63b42c8074aef609d -->
 
-Static runtime configuration for the PostgreSQL OLTP database and RisingWave streaming engine, tuned for MicroVM deployment and native logical CDC replication. At a glance:
+Static runtime configuration for the PostgreSQL OLTP/AGE database and RisingWave streaming engine, tuned for MicroVM deployment, native logical CDC replication, and Apache AGE preloading. At a glance:
 
-- **PostgreSQL CDC tuning** — Configures logical WAL replication (`wal_level = logical`, 10 replication slots/senders) and MicroVM memory limits (`shared_buffers = 128MB`, `max_connections = 50`).
+- **PostgreSQL CDC & AGE tuning** — Configures logical WAL replication (`wal_level = logical`, 10 replication slots/senders), `shared_preload_libraries = 'age'`, and MicroVM memory limits (`shared_buffers = 128MB`, `max_connections = 50`).
 - **RisingWave engine tuning** — Sets streaming checkpoint cadence (`checkpoint_interval_ms = 10000`, `min_checkpoint_interval_ms = 1000`), shared storage buffers, and barrier reads for batch queries.
 
 For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-005). Do not restate those details here — this section indexes the spec.
@@ -42,9 +42,11 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## docker
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `docker/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=docker sha=acd5c39b5141c709259900159230d70b1afa7970 -->
+<!-- blueprint:code path=docker sha=934d446371593c92be4a4da71520755c1d0dd898 -->
 
-Custom container images and initialization hooks for scheduled Iceberg compaction, MinIO bucket bootstrapping, and Lakekeeper catalog database provisioning. At a glance:
+Custom container images and initialization hooks for PostgreSQL 16 + Apache AGE, scheduled Iceberg/LanceDB compaction, MinIO bucket bootstrapping, and Lakekeeper/Context Engine database provisioning. At a glance:
+
+- **PostgreSQL 16 + Apache AGE image & init** — Builds PG16 with Apache AGE (`docker/postgres/Dockerfile`) and idempotently provisions `context_engine`, `context_engine_rw`/`context_engine_ro`, and `context_graph` (`init-context-engine.sql`).
 
 - **Compactor daemon image** — Builds a Python 3.12 image with `pyiceberg`, `pyarrow`, `duckdb` (`httpfs`/`iceberg` extensions), `lancedb`, `boto3`, `psql`, and `cron`, safely writing shell-escaped runtime env vars to `0600` `/etc/compactor.env` (preserving cloud IAM/STS).
 - **Compaction schedule** — Defaults to hourly execution of `/scripts/run_compaction.sh` via cron (overridable by validated `$COMPACT_CRON`).
@@ -71,9 +73,9 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## scripts
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `scripts/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=scripts sha=7934359d73c742a2e544f046563f4f83b9304d13 -->
+<!-- blueprint:code path=scripts sha=580162ebb8c842a223b3b96f2af561668b9b9f85 -->
 
-Operational CLI, orchestration, compaction, health-check, and verification scripts managing the PostgreSQL CDC to RisingWave to Lakekeeper Iceberg pipeline. At a glance:
+Operational CLI, orchestration, compaction, health-check, and verification scripts managing the PostgreSQL CDC to RisingWave to Lakekeeper Iceberg pipeline, managed LanceDB, and Apache AGE Context Engine checks (`check_context_engine.sh`). At a glance:
 
 - **Dynamic pipeline manager** — Introspects PostgreSQL schemas, maps types (`PG_TO_RW_TYPE_MAP`), bootstraps the Lakekeeper warehouse, and manages `register-table`, `sync-all`, `list-tables`, `drop-table`, `compact-table`, and `ensure-warehouse`.
 - **Initialization & seeding** — `init_pipeline.sh` bootstraps the CDC publication and syncs all schemas; `seed_data.sh` applies the e-commerce schema, syncs RisingWave, and loads sample mutations.
