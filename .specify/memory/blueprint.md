@@ -29,11 +29,11 @@
 ## config
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `config/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=config sha=5d4e083c657f2514439707c63b42c8074aef609d -->
+<!-- blueprint:code path=config sha=2ae498647b6551446fe36e6c36b0533592036efe -->
 
-Static runtime configuration for the PostgreSQL OLTP/AGE database and RisingWave streaming engine, tuned for MicroVM deployment, native logical CDC replication, and Apache AGE preloading. At a glance:
+Static runtime configuration for the PostgreSQL OLTP database and RisingWave streaming engine, tuned for MicroVM deployment and native logical CDC replication. At a glance:
 
-- **PostgreSQL CDC & AGE tuning** — Configures logical WAL replication (`wal_level = logical`, 10 replication slots/senders), `shared_preload_libraries = 'age'`, and MicroVM memory limits (`shared_buffers = 128MB`, `max_connections = 50`).
+- **PostgreSQL CDC tuning** — Configures logical WAL replication (`wal_level = logical`, 10 replication slots/senders) and MicroVM memory limits (`shared_buffers = 128MB`, `max_connections = 50`).
 - **RisingWave engine tuning** — Sets streaming checkpoint cadence (`checkpoint_interval_ms = 10000`, `min_checkpoint_interval_ms = 1000`), shared storage buffers, and barrier reads for batch queries.
 
 For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-005). Do not restate those details here — this section indexes the spec.
@@ -42,7 +42,7 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## docker
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `docker/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=docker sha=934d446371593c92be4a4da71520755c1d0dd898 -->
+<!-- blueprint:code path=docker sha=c977dd7ca237bebf9782bee11f99a363c27ed139 -->
 
 Custom container images and initialization hooks for PostgreSQL 16 + Apache AGE, scheduled Iceberg/LanceDB compaction, MinIO bucket bootstrapping, and Lakekeeper/Context Engine database provisioning. At a glance:
 
