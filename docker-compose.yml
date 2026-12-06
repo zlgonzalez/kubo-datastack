@@ -1,6 +1,9 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    build:
+      context: ./docker/postgres
+      dockerfile: Dockerfile
+    image: datastack-postgres-age:16
     container_name: datastack-postgres
     restart: unless-stopped
     command: postgres -c config_file=/etc/postgresql/postgresql.conf
@@ -11,6 +14,7 @@ services:
     volumes:
       - ./config/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
       - ./docker/postgres/init-lakekeeper.sql:/docker-entrypoint-initdb.d/init-lakekeeper.sql:ro
+      - ./docker/postgres/init-context-engine.sql:/docker-entrypoint-initdb.d/init-context-engine.sql:ro
       - postgres_data:/var/lib/postgresql/data
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
@@ -216,6 +220,38 @@ services:
       resources:
         limits:
           memory: 512M
+
+  context-engine-query:
+    profiles: ["context-engine"]
+    image: ${CONTEXT_ENGINE_IMAGE:-kubo-contextengine:latest}
+    build:
+      context: ../kubo-contextengine
+      dockerfile: Dockerfile
+    container_name: datastack-context-engine-query
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      PG_RO_DSN: postgresql://${CONTEXT_ENGINE_RO_USER:-context_engine_ro}:${CONTEXT_ENGINE_RO_PASSWORD:-context_engine_ro}@postgres:5432/${CONTEXT_ENGINE_DB:-context_engine}
+      LANCEDB_URI: ${LANCEDB_URI:-s3://lancedb/context_engine}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-minioadmin}
+      AWS_REGION: ${S3_REGION:-us-east-1}
+      AI_GATEWAY_BASE_URL: ${AI_GATEWAY_BASE_URL:-}
+      AI_GATEWAY_API_KEY: ${AI_GATEWAY_API_KEY:-}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
+    ports:
+      - "${CONTEXT_ENGINE_PORT:-8080}:8080"
+    deploy:
+      resources:
+        limits:
+          memory: 384M
 
 volumes:
   postgres_data:
