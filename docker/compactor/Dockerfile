@@ -19,11 +19,11 @@ RUN set -euo pipefail; \
     case "${TARGETARCH}" in \
         amd64) \
             SC_URL="https://github.com/aptible/supercronic/releases/download/${SUPERCRONIC_VERSION}/supercronic-linux-amd64"; \
-            SC_SHA="fe9525224be5a4d2c7a49711e33159b321662988d68122f593261b120c7f571d" \
+            SC_SHA="feefa310da569c81b99e1027b86b27b51e6ee9ab647747b49099645120cfc671" \
             ;; \
         arm64) \
             SC_URL="https://github.com/aptible/supercronic/releases/download/${SUPERCRONIC_VERSION}/supercronic-linux-arm64"; \
-            SC_SHA="c2f0c3c4427b963d7f46166a5e1b86d60c534789c2e867c5c8133d137d106684" \
+            SC_SHA="f1f8585c66de020fef494dd636058f99949d108f569fef00016a1c8b9eb145b3" \
             ;; \
         *) echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac; \

@@ -106,7 +106,7 @@ jobs:
           env \
             POSTGRES_USER=postgres POSTGRES_PASSWORD=dummy POSTGRES_DB=oltp \
             CONTEXT_ENGINE_RW_PASSWORD=dummy CONTEXT_ENGINE_RO_PASSWORD=dummy \
-            LAKEKEEPER_ENCRYPTION_KEY=0123456789abcdef0123456789abcdef \
+            LAKEKEEPER_ENCRYPTION_KEY=dummy \
             AWS_ACCESS_KEY_ID=dummy AWS_SECRET_ACCESS_KEY=dummy \
             S3_BUCKET=warehouse LANCEDB_BUCKET=kubo-lancedb \
             docker compose -f docker-compose.cloud.yml config -q

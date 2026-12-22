@@ -1,0 +1,7 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Dummy placeholder key used only for docker compose config validation in CI"
+paths = ['''^\.github/workflows/security-lint\.yml$''']
+regexes = ['''0123456789abcdef0123456789abcdef''']
