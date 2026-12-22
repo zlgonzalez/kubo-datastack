@@ -1,0 +1,6 @@
+# Pinned Python dependencies for kubo-datastack compactor & scheduled LanceDB jobs
+pyiceberg==0.9.0
+pyarrow==19.0.1
+duckdb==1.2.1
+lancedb==0.21.1
+boto3==1.37.23

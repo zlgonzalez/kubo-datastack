@@ -4,5 +4,10 @@ specs
 .agent
 *.log
 .env
+.env.prod
 .env.cloud
+*.key
+*.crt
+*.pem
+tests/
 volumes/

@@ -1,15 +1,18 @@
 -- ==============================================================================
 -- 01_telemetry_streaming_pipeline.sql: RisingWave Streaming & Iceberg Lakehouse
 -- ==============================================================================
+-- SECURITY: Credentials and endpoints are parameterized via `psql -v` variables.
+-- Execute via `scripts/apply_telemetry_pipeline.sh` rather than hardcoding secrets.
+-- ==============================================================================
 
--- 1. Create Ingestion Streaming Source from PostgreSQL / Neon CDC
+-- 1. Create Ingestion Streaming Source from PostgreSQL CDC
 CREATE SOURCE IF NOT EXISTS pg_cdc_source WITH (
     connector = 'postgres-cdc',
-    hostname = 'postgres',
-    port = '5432',
-    username = 'postgres',
-    password = 'postgres',
-    database.name = 'oltp',
+    hostname = :'pg_host',
+    port = :'pg_port',
+    username = :'pg_user',
+    password = :'pg_password',
+    database.name = :'pg_db',
     slot.name = 'rw_cdc_slot',
     publication.name = 'pg_cdc_publication'
 );
@@ -87,10 +90,9 @@ GROUP BY
     (payload->>'http_status')::INT
 EMIT ON WINDOW CLOSE;
 
--- 5. Streaming Sink to Lakekeeper REST Catalog (MinIO / Cloudflare R2)
+-- 5. Streaming Sink to Lakekeeper REST Catalog (MinIO / Cloudflare R2 / AWS S3)
 -- snapshot = 'false' prevents replaying historical rows as duplicates if the append-only sink
--- is recreated against an already-populated Iceberg table. Omit or set 'true' only for an initial
--- full backfill into an empty Iceberg table.
+-- is recreated against an already-populated Iceberg table.
 CREATE SINK IF NOT EXISTS iceberg_telemetry_sink
 FROM telemetry_telemetry_event_staging_source
 WITH (
@@ -99,15 +101,15 @@ WITH (
     force_append_only = 'true',
     snapshot = 'false',
     catalog.type = 'rest',
-    catalog.uri = 'http://lakekeeper:8181/catalog',
-    catalog.warehouse = 'lakehouse',
+    catalog.uri = :'lakekeeper_uri',
+    catalog.warehouse = :'lakekeeper_warehouse',
     database.name = 'telemetry',
     table.name = 'events',
-    s3.endpoint = 'http://minio:9000',
-    s3.access.key = 'minioadmin',
-    s3.secret.key = 'minioadmin',
-    s3.region = 'us-east-1',
-    s3.path.style.access = 'true',
+    s3.endpoint = :'s3_endpoint',
+    s3.access.key = :'aws_access_key_id',
+    s3.secret.key = :'aws_secret_access_key',
+    s3.region = :'s3_region',
+    s3.path.style.access = :'s3_path_style_access',
     create_table_if_not_exists = 'true'
 );
 

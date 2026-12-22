@@ -63,6 +63,7 @@ def resolve_lancedb_connection_params() -> Dict[str, Any]:
     in_docker = Path("/.dockerenv").exists()
 
     s3_bucket = get_env("S3_BUCKET", defaults, "warehouse") or "warehouse"
+    backup_bucket = get_env("BACKUP_R2_BUCKET", defaults)
     bucket = get_env("LANCEDB_BUCKET", defaults, "lancedb") or "lancedb"
     uri = get_env("LANCEDB_URI", defaults) or f"s3://{bucket}"
     bucket = _parse_bucket_from_s3_uri(uri, bucket)
@@ -70,6 +71,10 @@ def resolve_lancedb_connection_params() -> Dict[str, Any]:
     if uri.startswith("s3://") and bucket == s3_bucket:
         raise ValueError(
             f"Managed LanceDB bucket '{bucket}' must be isolated from Iceberg S3_BUCKET '{s3_bucket}'."
+        )
+    if uri.startswith("s3://") and backup_bucket and bucket == backup_bucket:
+        raise ValueError(
+            f"Managed LanceDB bucket '{bucket}' must be isolated from BACKUP_R2_BUCKET '{backup_bucket}'."
         )
 
     endpoint = get_env("S3_ENDPOINT", defaults) or get_env("AWS_ENDPOINT_URL", defaults)

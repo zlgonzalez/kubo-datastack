@@ -1,0 +1,52 @@
+name: Verify Encrypted R2 PostgreSQL Backup Restore
+
+on:
+  workflow_dispatch:
+    inputs:
+      database:
+        description: "Database name to verify (e.g., oltp or context_engine)"
+        required: false
+        default: "oltp"
+      backup_key:
+        description: "Optional explicit R2 object key (defaults to latest)"
+        required: false
+        default: ""
+  schedule:
+    # Weekly Sunday 04:00 UTC automated restore drill
+    - cron: "0 4 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-restore:
+    name: Decrypt & Restore Latest R2 Backup
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production-restore-verify
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install age & AWS CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age awscli
+
+      - name: Run Restore Verification
+        env:
+          BACKUP_R2_ENDPOINT: ${{ secrets.BACKUP_R2_ENDPOINT }}
+          BACKUP_R2_BUCKET: ${{ vars.BACKUP_R2_BUCKET || 'kubo-backups' }}
+          BACKUP_R2_ACCESS_KEY_ID: ${{ secrets.BACKUP_R2_ACCESS_KEY_ID }}
+          BACKUP_R2_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_R2_SECRET_ACCESS_KEY }}
+          BACKUP_AGE_IDENTITY: ${{ secrets.BACKUP_AGE_IDENTITY }}
+          INPUT_DATABASE: ${{ inputs.database || 'oltp' }}
+          INPUT_BACKUP_KEY: ${{ inputs.backup_key }}
+        run: |
+          ARGS=(--db "${INPUT_DATABASE:-oltp}")
+          if [ -n "${INPUT_BACKUP_KEY:-}" ]; then
+            ARGS+=(--backup-key "${INPUT_BACKUP_KEY}")
+          fi
+          chmod +x scripts/verify_restore.sh
+          ./scripts/verify_restore.sh "${ARGS[@]}"

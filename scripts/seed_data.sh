@@ -24,7 +24,7 @@ docker compose exec -T postgres env PGPASSWORD="${POSTGRES_PASSWORD}" \
 echo "✓ Schema applied (customers, orders, order_items)."
 
 echo "=== [2/3] Synchronizing RisingWave CDC Sources & Iceberg Sinks ==="
-python3 "${SCRIPT_DIR}/manage_pipeline.py" sync-all
+python3 "${SCRIPT_DIR}/manage_pipeline.py" sync-all --allowlist public.customers,public.orders,public.order_items
 
 echo "=== [3/3] Seeding Transactional Mutations (Inserts, Updates, Deletes) ==="
 docker compose exec -T postgres env PGPASSWORD="${POSTGRES_PASSWORD}" \

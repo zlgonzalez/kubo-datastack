@@ -11,10 +11,13 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       POSTGRES_DB: ${POSTGRES_DB:-oltp}
+      CONTEXT_ENGINE_RW_PASSWORD: ${CONTEXT_ENGINE_RW_PASSWORD:-context_engine_rw}
+      CONTEXT_ENGINE_RO_PASSWORD: ${CONTEXT_ENGINE_RO_PASSWORD:-context_engine_ro}
     volumes:
       - ./config/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
-      - ./docker/postgres/init-lakekeeper.sql:/docker-entrypoint-initdb.d/init-lakekeeper.sql:ro
-      - ./docker/postgres/init-context-engine.sql:/docker-entrypoint-initdb.d/init-context-engine.sql:ro
+      - ./docker/postgres/init-lakekeeper.sql:/docker-entrypoint-initdb.d/01-init-lakekeeper.sql:ro
+      - ./docker/postgres/init-context-engine.sql:/etc/postgresql/init-context-engine.sql:ro
+      - ./docker/postgres/init-context-engine.sh:/docker-entrypoint-initdb.d/02-init-context-engine.sh:ro
       - postgres_data:/var/lib/postgresql/data
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
@@ -29,7 +32,7 @@ services:
           memory: 384M
 
   minio:
-    image: cgr.dev/chainguard/minio:latest
+    image: minio/minio:${MINIO_VERSION:-RELEASE.2025-04-22T22-12-26Z}
     container_name: datastack-minio
     restart: unless-stopped
     command: server /data --console-address ":9001"
@@ -121,7 +124,7 @@ services:
           memory: 128M
 
   risingwave:
-    image: risingwavelabs/risingwave:latest
+    image: risingwavelabs/risingwave:${RISINGWAVE_VERSION:-v2.2.2}
     container_name: datastack-risingwave
     restart: unless-stopped
     command:
@@ -156,7 +159,7 @@ services:
           memory: 1536M
 
   risingwave-iceberg-compactor:
-    image: risingwavelabs/risingwave:latest
+    image: risingwavelabs/risingwave:${RISINGWAVE_VERSION:-v2.2.2}
     container_name: datastack-rw-iceberg-compactor
     restart: unless-stopped
     depends_on:
@@ -200,6 +203,7 @@ services:
       RISINGWAVE_USER: root
       COMPACT_CRON: ${COMPACT_CRON:-0 * * * *}
       COMPACT_TARGET_FILE_SIZE_MB: ${COMPACT_TARGET_FILE_SIZE_MB:-128}
+      RETENTION_DAYS: ${RETENTION_DAYS:-7}
       LAKEKEEPER_URI: ${LAKEKEEPER_URI:-http://lakekeeper:8181/catalog}
       LAKEKEEPER_WAREHOUSE: ${LAKEKEEPER_WAREHOUSE:-lakehouse}
       S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
@@ -223,7 +227,7 @@ services:
 
   context-engine-query:
     profiles: ["context-engine"]
-    image: ${CONTEXT_ENGINE_IMAGE:-kubo-contextengine:latest}
+    image: ${CONTEXT_ENGINE_IMAGE:-kubo-contextengine:dev}
     build:
       context: ../kubo-contextengine
       dockerfile: Dockerfile

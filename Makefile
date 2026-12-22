@@ -8,6 +8,7 @@ SHELL := /bin/bash
 # Environment files
 ENV_LOCAL := .env
 ENV_CLOUD := .env
+ENV_PROD := .env.prod
 SCHEMA ?= all
 
 .PHONY: help
@@ -48,12 +49,48 @@ down: ## Stop local data stack
 up-cloud: ## Start cloud data stack (omits MinIO, connects to native S3)
 	@echo "Starting cloud data stack..."
 	docker compose --env-file $(ENV_CLOUD) -f docker-compose.cloud.yml up -d
-	@docker compose -f docker-compose.cloud.yml ps
+	@docker compose --env-file $(ENV_CLOUD) -f docker-compose.cloud.yml ps
 
 .PHONY: down-cloud
 down-cloud: ## Stop cloud data stack
 	@echo "Stopping cloud data stack..."
-	docker compose -f docker-compose.cloud.yml down
+	docker compose --env-file $(ENV_CLOUD) -f docker-compose.cloud.yml down
+
+.PHONY: up-prod
+up-prod: ## Start Day-1 minimal production profile (<=512MB Postgres, internal network, TLS)
+	@echo "Starting Day-1 minimal production profile..."
+	docker compose --env-file $(ENV_PROD) -f docker-compose.prod.yml up -d
+	@docker compose --env-file $(ENV_PROD) -f docker-compose.prod.yml ps
+
+.PHONY: down-prod
+down-prod: ## Stop Day-1 production profile
+	@echo "Stopping Day-1 production profile..."
+	docker compose --env-file $(ENV_PROD) -f docker-compose.prod.yml down
+
+.PHONY: prod-backup
+prod-backup: ## Run one-shot encrypted PostgreSQL backup to Cloudflare R2 (kubo-backups)
+	docker compose --env-file $(ENV_PROD) -f docker-compose.prod.yml --profile ops run --rm backup
+
+.PHONY: prod-verify-restore
+prod-verify-restore: ## Download, decrypt, and verify restore of latest R2 backup
+	@bash -euo pipefail -c 'if [ -f "$(ENV_PROD)" ]; then set -a; source "$(ENV_PROD)"; set +a; fi; ./scripts/verify_restore.sh'
+
+.PHONY: prod-lancedb-compact
+prod-lancedb-compact: ## Run one-shot daily LanceDB compaction on Cloudflare R2 (kubo-lancedb)
+	docker compose --env-file $(ENV_PROD) -f docker-compose.prod.yml --profile ops run --rm lancedb-compactor
+
+.PHONY: prod-sync-roles
+prod-sync-roles: ## Idempotently sync/rotate Day-1 least-privilege PostgreSQL roles
+	./scripts/sync_prod_roles.sh
+
+.PHONY: test-prod
+test-prod: ## Run Day-1 production profile integration verification (TLS, roles, memory, wal_level)
+	./scripts/test_prod_profile.sh
+
+.PHONY: lint-security
+lint-security: ## Run static security invariants and Python unit/contract tests
+	./scripts/check_security_invariants.sh
+	python3 -m unittest discover -s tests -v
 
 .PHONY: init
 init: ## Initialize PostgreSQL CDC base publication infrastructure
@@ -70,8 +107,14 @@ register-table: ## Register arbitrary table into CDC -> Iceberg pipeline (Usage:
 	@python3 scripts/manage_pipeline.py register-table --table $(TABLE)
 
 .PHONY: sync-all
-sync-all: ## Auto-discover and register all candidate application tables
-	@python3 scripts/manage_pipeline.py sync-all --schema $(SCHEMA)
+sync-all: ## Register allowlisted non-PHI tables (Usage: make sync-all ALLOWLIST=schema.table,... or local dev)
+	@if [ -n "$(ALLOWLIST)" ]; then \
+		python3 scripts/manage_pipeline.py sync-all --allowlist "$(ALLOWLIST)"; \
+	elif [ -n "$${CDC_TABLE_ALLOWLIST:-}" ] || [ -n "$${CDC_ALLOWLIST_FILE:-}" ]; then \
+		python3 scripts/manage_pipeline.py sync-all; \
+	else \
+		python3 scripts/manage_pipeline.py sync-all --schema "$(SCHEMA)" --allow-all-schemas; \
+	fi
 
 .PHONY: list-tables
 list-tables: ## List registered tables and replication status across stack
@@ -174,7 +217,7 @@ test-lancedb: ## Run end-to-end LanceDB lifecycle, hybrid search, and compaction
 .PHONY: context-engine-init
 context-engine-init: ## Initialize Context Engine database, Apache AGE graph, and read-only role
 	@echo "Initializing Context Engine database and Apache AGE..."
-	docker exec -i datastack-postgres psql -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-oltp} < ./docker/postgres/init-context-engine.sql || true
+	docker exec -i datastack-postgres bash /docker-entrypoint-initdb.d/02-init-context-engine.sh
 
 .PHONY: context-engine-status
 context-engine-status: ## Check Apache AGE, extensions, and Context Engine readiness

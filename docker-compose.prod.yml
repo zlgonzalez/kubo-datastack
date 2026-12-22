@@ -1,0 +1,129 @@
+# ==============================================================================
+# Day-1 Cost-Optimized Production Profile (Single 4 GB Shared VPS - Option B)
+# ==============================================================================
+# - Runs ONLY PostgreSQL 16 + Apache AGE as an always-on service (<=512 MB RAM)
+# - Defers RisingWave, Lakekeeper, and Iceberg analytics to Phase 2
+# - Zero host port bindings: PostgreSQL is reachable ONLY on `kubo_internal`
+# - Enforces TLS (hostssl) + scram-sha-256 + least-privilege service roles
+# - Disables logical replication (wal_level=replica, max_replication_slots=0)
+# - One-shot maintenance jobs (`backup`, `lancedb-compactor`) live under
+#   `profiles: ["ops"]` with `restart: "no"` -> 0 MB idle VPS memory overhead.
+# ==============================================================================
+
+services:
+  postgres:
+    build:
+      context: ./docker/postgres
+      dockerfile: Dockerfile
+    image: datastack-postgres-age:16
+    container_name: datastack-postgres-prod
+    restart: unless-stopped
+    command: postgres -c config_file=/etc/postgresql/postgresql.prod.conf
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+      POSTGRES_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:?POSTGRES_MIGRATOR_PASSWORD is required}
+      POSTGRES_API_APP_PASSWORD: ${POSTGRES_API_APP_PASSWORD:?POSTGRES_API_APP_PASSWORD is required}
+      POSTGRES_AGENTS_APP_PASSWORD: ${POSTGRES_AGENTS_APP_PASSWORD:?POSTGRES_AGENTS_APP_PASSWORD is required}
+      CONTEXT_ENGINE_RW_PASSWORD: ${CONTEXT_ENGINE_RW_PASSWORD:?CONTEXT_ENGINE_RW_PASSWORD is required}
+      CONTEXT_ENGINE_RO_PASSWORD: ${CONTEXT_ENGINE_RO_PASSWORD:?CONTEXT_ENGINE_RO_PASSWORD is required}
+    volumes:
+      - ./config/postgres/postgresql.prod.conf:/etc/postgresql/postgresql.prod.conf:ro
+      - ./config/postgres/pg_hba.prod.conf:/etc/postgresql/pg_hba.prod.conf:ro
+      - ${POSTGRES_TLS_CERT_DIR:?POSTGRES_TLS_CERT_DIR is required}:/etc/postgresql/certs:ro
+      - ./docker/postgres/init-context-engine.sql:/etc/postgresql/init-context-engine.sql:ro
+      - ./docker/postgres/init-context-engine.sh:/docker-entrypoint-initdb.d/02-init-context-engine.sh:ro
+      - ./docker/postgres/init-prod-roles.sh:/docker-entrypoint-initdb.d/05-init-prod-roles.sh:ro
+      - postgres_prod_data:/var/lib/postgresql/data
+    networks:
+      - kubo_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:?POSTGRES_USER is required} -d ${POSTGRES_DB:?POSTGRES_DB is required}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # One-shot encrypted nightly PostgreSQL backup job -> Cloudflare R2 (kubo-backups)
+  # Invoke via host cron/systemd timer:
+  #   docker compose --env-file .env.prod -f docker-compose.prod.yml --profile ops run --rm backup
+  backup:
+    profiles: ["ops"]
+    build:
+      context: .
+      dockerfile: docker/backup/Dockerfile
+    image: datastack-backup:1.0.0
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      BACKUP_DATABASES: ${BACKUP_DATABASES:-oltp,context_engine}
+      BACKUP_R2_ENDPOINT: ${BACKUP_R2_ENDPOINT:?BACKUP_R2_ENDPOINT is required}
+      BACKUP_R2_BUCKET: ${BACKUP_R2_BUCKET:-kubo-backups}
+      BACKUP_R2_ACCESS_KEY_ID: ${BACKUP_R2_ACCESS_KEY_ID:?BACKUP_R2_ACCESS_KEY_ID is required}
+      BACKUP_R2_SECRET_ACCESS_KEY: ${BACKUP_R2_SECRET_ACCESS_KEY:?BACKUP_R2_SECRET_ACCESS_KEY is required}
+      BACKUP_ENCRYPTION_METHOD: ${BACKUP_ENCRYPTION_METHOD:-age}
+      BACKUP_AGE_RECIPIENT: ${BACKUP_AGE_RECIPIENT:-}
+      BACKUP_GPG_RECIPIENT: ${BACKUP_GPG_RECIPIENT:-}
+      BACKUP_GPG_PUBLIC_KEY: ${BACKUP_GPG_PUBLIC_KEY:-}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      LANCEDB_BUCKET: ${LANCEDB_BUCKET:-kubo-lancedb}
+    volumes:
+      - ./scripts:/scripts:ro
+    networks:
+      - kubo_internal
+    entrypoint: ["/scripts/backup_postgres.sh"]
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # One-shot daily LanceDB compaction job -> Cloudflare R2 (kubo-lancedb)
+  # Invoke via host cron/systemd timer (or GitHub Actions workflow):
+  #   docker compose --env-file .env.prod -f docker-compose.prod.yml --profile ops run --rm lancedb-compactor
+  lancedb-compactor:
+    profiles: ["ops"]
+    build:
+      context: .
+      dockerfile: docker/compactor/Dockerfile
+    image: datastack-compactor:1.0.0
+    restart: "no"
+    environment:
+      KUBO_ENV: prod
+      S3_ENDPOINT: ${S3_ENDPOINT:?S3_ENDPOINT is required}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_PATH_STYLE_ACCESS: ${S3_PATH_STYLE_ACCESS:-true}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}
+      LANCEDB_BUCKET: ${LANCEDB_BUCKET:-kubo-lancedb}
+      LANCEDB_URI: ${LANCEDB_URI:-s3://kubo-lancedb}
+      LANCEDB_ALLOW_HTTP: ${LANCEDB_ALLOW_HTTP:-false}
+      LANCEDB_RETENTION_DAYS: ${LANCEDB_RETENTION_DAYS:-7}
+      BACKUP_R2_BUCKET: ${BACKUP_R2_BUCKET:-kubo-backups}
+    volumes:
+      - ./scripts:/scripts:ro
+    networks:
+      - kubo_internal
+    entrypoint: ["/scripts/run_lancedb_compaction_job.sh"]
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+networks:
+  kubo_internal:
+    name: ${KUBO_INTERNAL_NETWORK:-kubo_internal}
+    driver: bridge
+
+volumes:
+  postgres_prod_data:

@@ -1,3 +1,18 @@
+# ==============================================================================
+# Phase-2 Deferred Cloud Analytics Profile (Hardened Safety Guards)
+# ==============================================================================
+# DEFERRED ON DAY 1 — Run on a dedicated analytics host in Phase 2.
+#
+# Security Guardrails:
+# - Zero hardcoded fallback encryption keys or SQL passwords (fail-fast `:?required`)
+# - All host ports bound exclusively to loopback (127.0.0.1) — access via SSH
+#   tunnel or private VPN; never expose 5432, 8181, 4566, or 5691 on 0.0.0.0.
+# - Before exposing Lakekeeper or RisingWave beyond loopback, configure:
+#     1. Lakekeeper OIDC (`LAKEKEEPER__OPENID_PROVIDER_URI`, `LAKEKEEPER__OPENID_AUDIENCE`)
+#     2. RisingWave authentication (`CREATE USER` + password/TLS)
+# - Pinned image versions (zero `:latest` tags).
+# ==============================================================================
+
 services:
   postgres:
     build:
@@ -8,18 +23,21 @@ services:
     restart: unless-stopped
     command: postgres -c config_file=/etc/postgresql/postgresql.conf
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      CONTEXT_ENGINE_RW_PASSWORD: ${CONTEXT_ENGINE_RW_PASSWORD:?CONTEXT_ENGINE_RW_PASSWORD is required}
+      CONTEXT_ENGINE_RO_PASSWORD: ${CONTEXT_ENGINE_RO_PASSWORD:?CONTEXT_ENGINE_RO_PASSWORD is required}
     volumes:
       - ./config/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
-      - ./docker/postgres/init-lakekeeper.sql:/docker-entrypoint-initdb.d/init-lakekeeper.sql:ro
-      - ./docker/postgres/init-context-engine.sql:/docker-entrypoint-initdb.d/init-context-engine.sql:ro
+      - ./docker/postgres/init-lakekeeper.sql:/docker-entrypoint-initdb.d/01-init-lakekeeper.sql:ro
+      - ./docker/postgres/init-context-engine.sql:/etc/postgresql/init-context-engine.sql:ro
+      - ./docker/postgres/init-context-engine.sh:/docker-entrypoint-initdb.d/02-init-context-engine.sh:ro
       - postgres_cloud_data:/var/lib/postgresql/data
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:?POSTGRES_USER is required} -d ${POSTGRES_DB:?POSTGRES_DB is required}"]
       interval: 3s
       timeout: 5s
       retries: 10
@@ -35,9 +53,9 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${LAKEKEEPER_DB:-lakekeeper}
-      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${LAKEKEEPER_DB:-lakekeeper}
-      LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_ENCRYPTION_KEY:-ThisIsA32ByteLongEncryptionKey123!}
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${LAKEKEEPER_DB:-lakekeeper}
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${LAKEKEEPER_DB:-lakekeeper}
+      LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_ENCRYPTION_KEY:?LAKEKEEPER_ENCRYPTION_KEY is required}
     command: ["migrate"]
     deploy:
       resources:
@@ -54,25 +72,25 @@ services:
       lakekeeper-migrate:
         condition: service_completed_successfully
     environment:
-      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${LAKEKEEPER_DB:-lakekeeper}
-      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${LAKEKEEPER_DB:-lakekeeper}
-      LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_ENCRYPTION_KEY:-ThisIsA32ByteLongEncryptionKey123!}
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${LAKEKEEPER_DB:-lakekeeper}
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${LAKEKEEPER_DB:-lakekeeper}
+      LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_ENCRYPTION_KEY:?LAKEKEEPER_ENCRYPTION_KEY is required}
       LAKEKEEPER__LISTEN_ADDRESS: 0.0.0.0:8181
       RUST_LOG: info
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}
       AWS_REGION: ${S3_REGION:-us-east-1}
       AWS_EC2_METADATA_DISABLED: "true"
     command: ["serve"]
     ports:
-      - "${LAKEKEEPER_PORT:-8181}:8181"
+      - "127.0.0.1:${LAKEKEEPER_PORT:-8181}:8181"
     deploy:
       resources:
         limits:
           memory: 128M
 
   risingwave:
-    image: risingwavelabs/risingwave:latest
+    image: risingwavelabs/risingwave:${RISINGWAVE_VERSION:-v2.2.2}
     container_name: datastack-risingwave-cloud
     restart: unless-stopped
     command:
@@ -88,14 +106,14 @@ services:
       lakekeeper:
         condition: service_started
     environment:
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}
       AWS_REGION: ${S3_REGION:-us-east-1}
       AWS_EC2_METADATA_DISABLED: "true"
       ENABLE_TELEMETRY: "false"
     ports:
-      - "${RISINGWAVE_PORT:-4566}:4566"
-      - "${RISINGWAVE_DASHBOARD_PORT:-5691}:5691"
+      - "127.0.0.1:${RISINGWAVE_PORT:-4566}:4566"
+      - "127.0.0.1:${RISINGWAVE_DASHBOARD_PORT:-5691}:5691"
     volumes:
       - ./config/risingwave/risingwave.toml:/risingwave.toml:ro
       - risingwave_cloud_data:/risingwave_data
@@ -105,7 +123,7 @@ services:
           memory: 1536M
 
   risingwave-iceberg-compactor:
-    image: risingwavelabs/risingwave:latest
+    image: risingwavelabs/risingwave:${RISINGWAVE_VERSION:-v2.2.2}
     container_name: datastack-rw-iceberg-compactor-cloud
     restart: unless-stopped
     depends_on:
@@ -121,8 +139,8 @@ services:
       - --compactor-total-memory-bytes=1073741824
       - --compactor-meta-cache-memory-bytes=67108864
     environment:
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}
       AWS_REGION: ${S3_REGION:-us-east-1}
       AWS_EC2_METADATA_DISABLED: "true"
       ENABLE_TELEMETRY: "false"
@@ -143,22 +161,24 @@ services:
       lakekeeper:
         condition: service_started
     environment:
+      KUBO_ENV: cloud
       RISINGWAVE_HOST: risingwave
       RISINGWAVE_PORT: 4566
       RISINGWAVE_DB: dev
-      RISINGWAVE_USER: root
+      RISINGWAVE_USER: ${RISINGWAVE_USER:-root}
       COMPACT_CRON: ${COMPACT_CRON:-0 */2 * * *}
       COMPACT_TARGET_FILE_SIZE_MB: ${COMPACT_TARGET_FILE_SIZE_MB:-256}
+      RETENTION_DAYS: ${RETENTION_DAYS:-7}
       LAKEKEEPER_URI: ${LAKEKEEPER_URI:-http://lakekeeper:8181/catalog}
       LAKEKEEPER_WAREHOUSE: ${LAKEKEEPER_WAREHOUSE:-lakehouse}
-      S3_ENDPOINT: ${S3_ENDPOINT}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_PATH_STYLE_ACCESS: ${S3_PATH_STYLE_ACCESS:-false}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}
       AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
-      S3_BUCKET: ${S3_BUCKET:-warehouse}
-      LANCEDB_BUCKET: ${LANCEDB_BUCKET:-lancedb}
+      S3_BUCKET: ${S3_BUCKET:?S3_BUCKET is required}
+      LANCEDB_BUCKET: ${LANCEDB_BUCKET:?LANCEDB_BUCKET is required}
       LANCEDB_URI: ${LANCEDB_URI:-}
       LANCEDB_ALLOW_HTTP: ${LANCEDB_ALLOW_HTTP:-false}
       LANCEDB_RETENTION_DAYS: ${LANCEDB_RETENTION_DAYS:-7}
