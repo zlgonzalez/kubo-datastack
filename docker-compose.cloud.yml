@@ -90,7 +90,7 @@ services:
           memory: 128M
 
   risingwave:
-    image: risingwavelabs/risingwave:${RISINGWAVE_VERSION:-v2.2.2}
+    image: risingwavelabs/risingwave:${RISINGWAVE_VERSION:-v3.1.2}
     container_name: datastack-risingwave-cloud
     restart: unless-stopped
     command:
@@ -123,7 +123,7 @@ services:
           memory: 1536M
 
   risingwave-iceberg-compactor:
-    image: risingwavelabs/risingwave:${RISINGWAVE_VERSION:-v2.2.2}
+    image: risingwavelabs/risingwave:${RISINGWAVE_VERSION:-v3.1.2}
     container_name: datastack-rw-iceberg-compactor-cloud
     restart: unless-stopped
     depends_on:
