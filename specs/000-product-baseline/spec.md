@@ -1,7 +1,7 @@
 # Product Baseline Specification: kubo-datastack
 
 **Status**: Canonical Behavioral Baseline (Living Document)  
-**Scope**: Shipped behavior of the PostgreSQL CDC → RisingWave → Apache Iceberg (Lakekeeper) data stack.  
+**Scope**: Shipped behavior of `kubo-datastack`: the Day-1 cost-optimized hardened PostgreSQL 16 + Apache AGE production profile (with encrypted Cloudflare R2 backups and scheduled one-shot LanceDB compaction), managed LanceDB vector/multimodal store, and the local / Phase-2 hardened PostgreSQL CDC → RisingWave → Apache Iceberg (Lakekeeper) analytics stack.  
 **Companion Architecture Map**: See `.specify/memory/blueprint.md` for subsystem ownership, file locations, and dependency edges.
 
 ---
@@ -19,7 +19,7 @@
 ### Functional Requirements
 
 - **FR-001 (Local Stack Provisioning)**: The system MUST support a local deployment mode that provisions PostgreSQL (with logical WAL replication enabled), MinIO S3-compatible object storage, an idempotent object-storage bucket initializer, Lakekeeper catalog database migration and REST catalog service, RisingWave standalone streaming engine, a dedicated RisingWave Iceberg compactor node, and a scheduled compaction daemon.
-- **FR-002 (Cloud Stack Provisioning)**: The system MUST support a cloud deployment mode that omits local MinIO emulation and connects Lakekeeper, RisingWave, and the compactor directly to an external S3-compatible object store using configured credentials, region, endpoint, and path-style access settings.
+- **FR-002 (Cloud Stack Provisioning)**: The system MUST support a Phase-2 cloud analytics deployment mode that omits local MinIO emulation and connects Lakekeeper, RisingWave, and the compactor directly to an external S3-compatible object store using explicitly configured credentials, region, endpoint, and path-style access settings, while enforcing fail-fast secret validation (FR-055, FR-056) and loopback/private-only port bindings (FR-057).
 - **FR-003 (Environment Bootstrapping)**: When starting the local stack without a local environment configuration file, the system MUST initialize one from the local example defaults before launching services.
 - **FR-004 (Catalog Database & Bucket Readiness)**: On initial startup, PostgreSQL MUST provision a dedicated `lakekeeper` database for catalog metadata, and in local mode the bucket initializer MUST wait until object storage reports live before idempotently creating the configured warehouse bucket.
 - **FR-005 (MicroVM Resource & CDC Readiness)**: PostgreSQL MUST start configured for logical replication (`wal_level = logical`, up to 10 WAL senders and 10 replication slots) within MicroVM-appropriate memory bounds, and RisingWave MUST run with periodic streaming checkpoints (10s default, 1s minimum) and barrier reads enabled for batch queries.
@@ -60,7 +60,7 @@
 
 ### Functional Requirements
 
-- **FR-011 (CDC Publication Bootstrap)**: Pipeline initialization MUST idempotently create the PostgreSQL logical publication `pg_cdc_publication` and then auto-synchronize all eligible user tables across all non-system schemas.
+- **FR-011 (CDC Publication Bootstrap)**: Pipeline initialization MUST idempotently create the PostgreSQL logical publication `pg_cdc_publication` and then synchronize only tables permitted by the configured non-PHI CDC allowlist (FR-058) rather than blindly ingesting all user schemas.
 - **FR-012 (Shared CDC Source)**: Before creating any per-table CDC ingestion table, the system MUST idempotently create a shared RisingWave `postgres-cdc` source (`pg_cdc_source`) bound to logical replication slot `rw_cdc_slot` and publication `pg_cdc_publication`.
 - **FR-013 (Schema Introspection & Primary Key Requirement)**: Registering a table MUST introspect its columns, PostgreSQL data types, and primary key constraints from `information_schema`. Registration MUST fail with an error if the table does not exist or has no `PRIMARY KEY` defined.
 - **FR-014 (PostgreSQL-to-RisingWave Type Mapping)**: The system MUST map standard PostgreSQL scalar, temporal, binary, and JSON types (`varchar`/`text`/`char`/`uuid`/`citext` → `VARCHAR`, `int2`/`smallserial` → `SMALLINT`, `int4`/`serial` → `INT`, `int8`/`bigserial` → `BIGINT`, `numeric`/`decimal` → `NUMERIC`, `real`/`float4` → `REAL`, `double precision`/`float8` → `DOUBLE PRECISION`, `bool`/`boolean` → `BOOLEAN`, `date` → `DATE`, `time` → `TIME`, `timestamp` → `TIMESTAMP`, `timestamptz` → `TIMESTAMPTZ`, `json`/`jsonb` → `JSONB`, `bytea` → `BYTEA`) and MUST fall back to `VARCHAR` for any unrecognized PostgreSQL type.
@@ -68,7 +68,7 @@
 - **FR-016 (Deterministic Pipeline Object Naming)**: For tables in the `public` schema, created pipeline objects MUST be named `<table>_source` (RisingWave CDC table), `<table>_iceberg_sink` (RisingWave sink), and `<table>_lakehouse` (Iceberg table in namespace `lakehouse`). For tables in any non-`public` schema `<schema>`, object names MUST be prefixed with `<schema>_` (`<schema>_<table>_source`, `<schema>_<table>_iceberg_sink`, `<schema>_<table>_lakehouse`).
 - **FR-017 (Upsert Iceberg Sink Provisioning)**: Registering a table MUST idempotently create an Iceberg `upsert` sink from the RisingWave CDC source table into the Lakekeeper REST catalog with `primary_key` set to the introspected primary key columns, `force_compaction = 'true'`, and `create_table_if_not_exists = 'true'`.
 - **FR-018 (Background DDL & Parallelism Controls)**: Sink creation MUST execute with `SET BACKGROUND_DDL = true` by default (controllable via `RW_BACKGROUND_DDL` or a `--no-background-ddl` flag to wait synchronously for backfill), and table/sink creation MUST apply `SET streaming_parallelism = <n>` when explicitly configured via environment or CLI option.
-- **FR-019 (Multi-Schema Discovery & System Exclusions)**: Auto-synchronization (`sync-all`) and listing (`list-tables`) MUST accept a single schema name, a comma-separated list of schemas, or `all` (all non-system PostgreSQL namespaces excluding `pg_*`, `information_schema`, `rw_catalog`, and `lakekeeper`). Within target schemas, discovery MUST exclude `pg_*`, `sql_*`, and `_sqlx_*` tables, and in `public` MUST additionally exclude Lakekeeper internal catalog tables. During `sync-all`, tables that fail registration (such as tables without primary keys) MUST be skipped with a warning rather than aborting remaining tables.
+- **FR-019 (Multi-Schema Discovery & System Exclusions)**: Listing (`list-tables`) and explicit schema-scoped discovery MUST accept a single schema name, a comma-separated list of schemas, or `all` (all non-system PostgreSQL namespaces excluding `pg_*`, `information_schema`, `rw_catalog`, and `lakekeeper`), while Phase-2 CDC synchronization MUST enforce an explicit non-PHI table allowlist instead of `--schema all` (FR-058). Within target schemas, discovery MUST exclude `pg_*`, `sql_*`, and `_sqlx_*` tables, and in `public` MUST additionally exclude Lakekeeper internal catalog tables. During batch synchronization, tables that fail registration (such as tables without primary keys) MUST be skipped with a warning rather than aborting remaining tables.
 - **FR-020 (Pipeline Status Listing)**: Listing tables MUST display each discovered candidate table alongside whether it is currently a member of `pg_cdc_publication` (`YES`/`NO`) and its corresponding RisingWave source table and Iceberg sink identifiers. `[NEEDS CLARIFICATION: list-tables currently queries rw_catalog.rw_tables and rw_catalog.rw_sinks to compute existence flags, but prints the expected RisingWave object names rather than YES/NO existence indicators.]`
 - **FR-021 (Table Deregistration)**: Deregistering a table MUST drop its RisingWave Iceberg sink (`IF EXISTS`), drop its RisingWave CDC source table (`IF EXISTS`), and remove the table from `pg_cdc_publication` (`IF EXISTS`), preserving existing Iceberg data in object storage.
 
@@ -101,7 +101,7 @@
   1. **RisingWave Sink Vacuum**: Discover active Iceberg sinks (or target a specific sink/table) and run `VACUUM FULL <sink>`. If RisingWave reports that no dedicated Iceberg compactor is available, the runner MUST automatically fall back to `VACUUM <sink>` for manifest rewrite and snapshot expiration.
   2. **Catalog-Wide Lakekeeper Compaction & Delete-File Cleanup**: Inspect tables across all namespaces in the Lakekeeper warehouse (or a specified target table matching either exact name or `<name>_lakehouse`, optionally namespace-qualified) and compact any table that has more than 1 data file, any delete files, or any delete manifests.
 - **FR-023 (Merge-on-Read Overwrite & Counter Cleanup)**: When compacting a Lakekeeper table, the system MUST read the current spec-correct live rows via Merge-on-Read (applying all position and equality deletes), align column types to the Iceberg table's exact schema, atomically overwrite the table into a single clean data file with zero delete files, and record `removed-delete-files`, `removed-position-deletes`, and `removed-equality-deletes` snapshot properties when non-zero stale counters exist.
-- **FR-024 (Snapshot Expiration)**: After compaction (or whenever a table has more than 1 snapshot), the Lakekeeper compactor MUST expire historical snapshots older than the current UTC timestamp so only the latest clean snapshot remains. `[NEEDS CLARIFICATION: Environment templates define RETENTION_DAYS=7, but current snapshot expiration expires all snapshots older than now(UTC) without applying RETENTION_DAYS.]`
+- **FR-024 (Snapshot Expiration)**: After compaction (or whenever a table has more than 1 snapshot), the Lakekeeper compactor MUST calculate the expiration cutoff using `RETENTION_DAYS` (`now(UTC) - RETENTION_DAYS`), expiring historical snapshots older than the cutoff while retaining snapshots within the `RETENTION_DAYS` window and always preserving at least the current live snapshot. Invalid (negative or non-integer) `RETENTION_DAYS` values MUST be rejected with a clear error.
 - **FR-025 (Container-Safe Storage Endpoint Override)**: When running compaction inside a container where Lakekeeper vends a browser-only S3 endpoint (such as `minio.localhost`), the compactor MUST override Iceberg FileIO to use the container-reachable S3 endpoint.
 - **FR-026 (Dry-Run & Failure Reporting)**: The Lakekeeper compactor MUST support a `--dry-run` mode that reports tables needing maintenance without modifying snapshots, and MUST report a summary of compacted, skipped, and failed tables, exiting non-zero if any table fails or an explicitly targeted table is not found.
 - **FR-027 (Scheduled Compaction Daemon)**: The compactor container MUST persist runtime connection and S3 environment variables for cron jobs and execute the compaction runner on a configurable cron schedule (`COMPACT_CRON`, defaulting to hourly `0 * * * *` in local mode and every 2 hours `0 */2 * * *` in cloud mode).
@@ -117,6 +117,10 @@
   - **Given** an Iceberg table has 1 data file, 0 delete files, 0 delete manifests, and 1 snapshot,
   - **When** the Lakekeeper compactor runs,
   - **Then** the table is skipped without creating a new snapshot.
+- **Scenario 4.3 — Retention-Aware Iceberg Snapshot Expiration**
+  - **Given** an Iceberg table has snapshots both older than and newer than `RETENTION_DAYS`,
+  - **When** Iceberg snapshot expiration runs,
+  - **Then** snapshots older than `now(UTC) - RETENTION_DAYS` are expired while snapshots within the `RETENTION_DAYS` window and the current live snapshot are retained, and invalid (negative or non-integer) `RETENTION_DAYS` values are rejected with a clear error.
 
 ---
 
@@ -189,7 +193,7 @@
 ### Functional Requirements
 
 - **FR-042 (PostgreSQL 16 + Apache AGE Image & Scoped Preload)**: The PostgreSQL container image MUST ship PostgreSQL 16 with the Apache AGE extension installed and preloaded specifically for the `context_engine` database via `ALTER DATABASE context_engine SET session_preload_libraries = 'age'` (avoiding cluster-wide `ProcessUtility_hook` interference with `lakekeeper` or `oltp` DDL) while preserving `wal_level = logical` for CDC replication.
-- **FR-043 (Idempotent Context Engine Database, Roles & AGE Graph Bootstrap)**: Database initialization (`docker/postgres/init-context-engine.sql`) MUST idempotently provision the `context_engine` database, the read-write role (`context_engine_rw`) with full ownership of `context_graph` and `ag_catalog` privileges, the strictly read-only role (`context_engine_ro`), and the `context_graph` Apache AGE graph; `scripts/check_context_engine.sh` (`make test-age`) MUST verify AGE readiness and query service health.
+- **FR-043 (Idempotent Context Engine Database, Roles & AGE Graph Bootstrap)**: Database initialization MUST idempotently provision the `context_engine` database, the read-write role (`context_engine_rw`) with full ownership of `context_graph` and `ag_catalog` privileges, the strictly read-only role (`context_engine_ro`), and the `context_graph` Apache AGE graph using externally supplied environment secrets (zero hardcoded SQL passwords), supporting idempotent re-runs and password rotation without re-creating the cluster; health verification (`make test-age`) MUST verify AGE readiness and query service health.
 
 ### Acceptance Scenarios
 
@@ -197,3 +201,86 @@
   - **Given** `kubo-datastack` is running with the PG16 + Apache AGE container,
   - **When** an operator runs `make test-age`,
   - **Then** the `context_engine` database, `context_graph` AGE graph, and `context_engine_rw` / `context_engine_ro` roles are verified and the check exits 0.
+
+---
+
+## Domain 9: Day-1 Production Profile, Encrypted Backups & Scheduled Maintenance
+
+### Functional Requirements
+
+- **FR-044 (Day-1 Minimal Production Profile)**: The system MUST provide a dedicated Day-1 production deployment profile targeting a single 4 GB shared VPS that runs only Day-1 core services (PostgreSQL 16 + Apache AGE and scheduled maintenance/backup jobs) and omits RisingWave, Lakekeeper, Iceberg compactors, and local MinIO.
+- **FR-045 (Day-1 PostgreSQL Memory & VPS Tuning)**: In Day-1 production mode, PostgreSQL 16 MUST enforce a container memory limit of at most 512 MB and memory/connection tuning parameters appropriate for a 4 GB shared VPS so it operates reliably without OOM kills or starving co-located services.
+- **FR-046 (Day-1 Internal-Only Network Binding)**: In Day-1 production mode, PostgreSQL MUST bind exclusively to an internal private Docker network shared with authorized sibling services and MUST NOT publish any port on host `0.0.0.0`.
+- **FR-047 (Mandatory TLS for Day-1 PostgreSQL)**: In Day-1 production mode, PostgreSQL MUST require TLS for all client connections and reject non-TLS (`hostnossl` / `sslmode=disable`) network connections at authentication time.
+- **FR-048 (Least-Privilege Service Roles & Idempotent Rotation)**: Day-1 production database initialization MUST idempotently provision separate, non-superuser roles with distinct least-privilege permissions for `elderly-microservices`, `kubo-agents`, and database migrations, using explicitly provided environment secrets (zero hardcoded passwords in SQL or scripts). Application services MUST NOT connect as the PostgreSQL superuser, and re-running initialization or role-sync scripts against an existing data volume MUST NOT fail on already-existing roles/databases and MUST support rotating role passwords cleanly without re-creating the cluster.
+- **FR-049 (Disable Logical Replication in Day-1 Mode)**: In Day-1 production mode, PostgreSQL MUST disable logical replication (`wal_level = replica`, with logical replication slots/senders disabled or minimized) and MUST NOT apply `REPLICA IDENTITY FULL` to application tables, eliminating unnecessary WAL retention and disk bloat until Phase 2 is enabled.
+- **FR-050 (Automated Encrypted Nightly Backups to Cloudflare R2)**: The system MUST provide an automated nightly PostgreSQL backup job that produces a consistent compressed database backup, encrypts it client-side using an operator-supplied encryption key before transfer, and uploads the encrypted archive with an integrity checksum to Cloudflare R2 over HTTPS. If the encryption key or R2 credentials are missing or invalid, the job MUST fail fast with a non-zero exit status and clear diagnostic output without uploading unencrypted data.
+- **FR-051 (Backup Retention Pruning & Temporary File Cleanup)**: After a nightly backup upload succeeds, the backup job MUST prune remote backup archives older than the configured retention window (default 14 days), and MUST unconditionally delete temporary local backup artifacts on both success and failure to prevent VPS disk exhaustion.
+- **FR-052 (Documented Restore Verification)**: The repository MUST provide a repeatable restore verification procedure and helper command enabling operators to download an encrypted backup from Cloudflare R2, verify its integrity checksum, decrypt it with the operator's decryption key, restore it into an isolated verification database, and validate schema and row-count fidelity.
+- **FR-053 (Production Cloudflare R2 Contract for LanceDB)**: The Day-1 production profile and environment template MUST configure Cloudflare R2 (`kubo-lancedb` bucket, HTTPS-only, `auto` region, path-style/endpoint settings) as the production object store for `kubo-agents` LanceDB while enforcing bucket isolation so LanceDB compaction never targets the Iceberg warehouse or PostgreSQL backup bucket.
+- **FR-054 (Scheduled Daily One-Shot LanceDB Compaction)**: In Day-1 production mode, LanceDB compaction MUST execute as a scheduled daily one-shot job (compacting eligible tables, pruning versions older than the configured retention period, default `LANCEDB_RETENTION_DAYS=7`, and exiting cleanly with zero persistent idle memory footprint) rather than running an always-on 512 MB daemon container.
+
+### Acceptance Scenarios
+
+- **Scenario 9.1 — Minimal, Memory-Bounded, Network-Isolated Day-1 Startup**
+  - **Given** a Day-1 production environment configured with required secrets and TLS certificates,
+  - **When** the Platform Operator starts the Day-1 production profile,
+  - **Then** PostgreSQL 16 starts with a memory ceiling of at most 512 MB, binds exclusively to the internal private network with zero host `0.0.0.0` port bindings, and does not launch RisingWave, Lakekeeper, MinIO, or an always-on compactor service.
+- **Scenario 9.2 — Mandatory TLS & Least-Privilege Role Enforcement**
+  - **Given** the Day-1 PostgreSQL instance is running,
+  - **When** `elderly-microservices`, `kubo-agents`, or the migration runner connects,
+  - **Then** encrypted (TLS) connections succeed under their respective least-privilege roles, unencrypted (`sslmode=disable`) connections are rejected, and application roles cannot perform superuser or cross-service administrative actions.
+- **Scenario 9.3 — Logical Replication Disabled in Day-1 Mode**
+  - **Given** the Day-1 PostgreSQL instance is running,
+  - **When** an operator inspects write-ahead logging and table replication settings,
+  - **Then** logical replication is disabled (`wal_level = replica`) and `REPLICA IDENTITY FULL` is not applied.
+- **Scenario 9.4 — Fail-Fast Missing Secrets & Idempotent Role Password Rotation**
+  - **Given** required database or role secrets are missing from the Day-1 environment configuration,
+  - **When** the Platform Operator attempts to start the Day-1 profile,
+  - **Then** startup fails fast with a clear error rather than falling back to default or empty credentials; conversely, re-running role synchronization with rotated passwords against an existing volume updates role credentials cleanly without error.
+- **Scenario 9.5 — Automated Encrypted Nightly Backup, Retention Pruning & Failure Cleanup**
+  - **Given** the Day-1 production database is running with valid R2 backup credentials and an encryption key configured,
+  - **When** the scheduled nightly backup job runs (or is invoked on demand),
+  - **Then** a consistent PostgreSQL backup is created, encrypted client-side before upload, stored in Cloudflare R2 with a checksum, old backups beyond the configured retention period are pruned, and temporary local dump artifacts are deleted unconditionally on both success and failure (exiting non-zero without uploading unencrypted data if credentials or encryption keys are missing/invalid).
+- **Scenario 9.6 — Verified End-to-End Backup Restore from Cloudflare R2**
+  - **Given** an encrypted backup object exists in Cloudflare R2,
+  - **When** an operator executes the documented restore verification procedure using the decryption key,
+  - **Then** the backup downloads, passes integrity verification, decrypts cleanly, restores into an isolated verification target without errors, and matches the expected database schemas and row counts.
+- **Scenario 9.7 — Production R2 LanceDB Bucket Isolation & Daily One-Shot Compaction**
+  - **Given** `kubo-agents` is configured with the Day-1 production Cloudflare R2 contract targeting `kubo-lancedb` over HTTPS,
+  - **When** the daily LanceDB compaction job runs,
+  - **Then** bucket isolation is verified against backup and analytics buckets, eligible LanceDB tables are compacted and old versions pruned, and the job container exits cleanly with zero persistent idle memory footprint.
+
+---
+
+## Domain 10: Phase-2 Analytics Hardening, Container Supply Chain & CI Security
+
+### Functional Requirements
+
+- **FR-055 (Eliminate Hardcoded Fallback Secrets)**: The system MUST remove all hardcoded fallback encryption keys (including the default Lakekeeper encryption key) and all hardcoded SQL role passwords (including Context Engine role creation passwords) across cloud compose profiles, initialization SQL, and operational scripts.
+- **FR-056 (Fail-Fast Explicit Environment Secrets)**: Starting the Day-1 production profile or the deferred Phase-2 cloud analytics profile MUST fail fast with a clear error naming the missing secret(s) if any required secret environment variable is unset or empty, while preserving localhost-only developer workflows.
+- **FR-057 (Private/Loopback-Only Port Bindings in Phase-2 Cloud Profile)**: All ports exposed by services in the deferred Phase-2 cloud analytics profile (PostgreSQL, Lakekeeper, RisingWave SQL, RisingWave dashboard) MUST bind exclusively to loopback (`127.0.0.1`) or remain internal-only on a private Docker network, never `0.0.0.0`.
+- **FR-058 (Explicit Non-PHI CDC Table Allowlist)**: Phase-2 CDC pipeline synchronization MUST replace `--schema all` auto-ingestion with an explicit, operator-configured allowlist of approved non-PHI schema-qualified tables so sensitive/PHI tables cannot be inadvertently replicated into RisingWave or Iceberg. If the allowlist is empty, unset, or references a non-existent table or a table without a primary key, sync MUST fail or skip explicitly with a clear diagnostic rather than falling back to `--schema all`.
+- **FR-059 (Non-Root Custom Containers)**: Every custom container image in `kubo-datastack` (e.g., PostgreSQL+AGE, compactor, backup runner, bucket initializer) MUST execute its runtime process as a non-root user (non-zero UID) with minimal filesystem permissions required for its task.
+- **FR-060 (Pinned Container Image Versions)**: All container images across compose files and Dockerfiles MUST reference explicit, immutable version tags with zero `:latest` tags.
+- **FR-061 (Pinned Python Dependencies)**: All Python packages installed in custom container images or scheduled maintenance workflows MUST be pinned to exact versions in a tracked requirements manifest.
+- **FR-062 (Automated CI Security & Lint Gates)**: The repository MUST enforce automated CI checks on pull requests and main-branch pushes that validate compose configurations, lint shell scripts, Python code, and Dockerfiles, scan for hardcoded secrets, and verify pinned versions and security guardrails, while preserving local development compatibility.
+
+### Acceptance Scenarios
+
+- **Scenario 10.1 — Phase-2 Cloud Fail-Fast Secret Enforcement**
+  - **Given** the Phase-2 cloud analytics profile is invoked without explicitly setting the Lakekeeper encryption key, database role passwords, or object storage credentials,
+  - **When** configuration validation or container startup runs,
+  - **Then** startup fails immediately with an error naming the missing required secret(s) and never falls back to a hardcoded default value.
+- **Scenario 10.2 — Phase-2 Cloud Loopback/Private-Only Port Bindings**
+  - **Given** the Phase-2 cloud analytics profile is started with valid secrets,
+  - **When** network port bindings are inspected,
+  - **Then** every internal service port (PostgreSQL, Lakekeeper, RisingWave SQL, RisingWave dashboard) is bound exclusively to loopback (`127.0.0.1`) or an internal private network, never `0.0.0.0`.
+- **Scenario 10.3 — Explicit Non-PHI CDC Table Allowlist Enforcement**
+  - **Given** an operator initializes or synchronizes the CDC pipeline in Phase-2 mode,
+  - **When** table registration runs with a configured allowlist (or with an empty/unset/invalid allowlist),
+  - **Then** only tables explicitly listed in the non-PHI allowlist are registered, unapproved/PHI tables are never auto-ingested via `--schema all`, and empty/unset/invalid entries fail or skip explicitly with a clear diagnostic.
+- **Scenario 10.4 — Non-Root Containers, Pinned Versions & Automated CI Security/Lint Gates**
+  - **Given** all custom container images, compose files, Dockerfiles, and Python dependency manifests in `kubo-datastack`,
+  - **When** images are built and the CI security and lint pipeline runs on a pull request,
+  - **Then** every custom container runs as a non-root UID, zero `:latest` image tags exist, all Python dependencies are pinned to exact versions, and all lint, secret-scanning, compose validation, and security guardrail gates execute and block merge on any failure.

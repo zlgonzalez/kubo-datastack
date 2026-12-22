@@ -18,11 +18,11 @@
 
 ## Table of Contents
 
-- `config` — Static runtime configuration for the PostgreSQL OLTP database and RisingWave streaming engine, tuned for MicroVM deployment and native logical CDC replication; **distilled** → `specs/000-product-baseline`
-- `docker` — Custom container images and initialization hooks for scheduled Iceberg compaction, MinIO bucket bootstrapping, and Lakekeeper catalog database provisioning; **distilled** → `specs/000-product-baseline`
+- `config` — Static runtime configuration for Day-1 production PostgreSQL (4 GB VPS, TLS, `wal_level = replica`), local/Phase-2 PostgreSQL CDC & RisingWave tuning, and the explicit Phase-2 non-PHI CDC table allowlist; **distilled** → `specs/000-product-baseline`
+- `docker` — Hardened, pinned, non-root custom container images and initialization hooks for PostgreSQL 16 + Apache AGE (with least-privilege prod & parameterized Context Engine roles), encrypted R2 backup/restore, scheduled Iceberg/LanceDB compaction, MinIO bucket bootstrapping, and Lakekeeper catalog DB provisioning; **distilled** → `specs/000-product-baseline`
 - `examples` — Sample e-commerce OLTP schema and transactional mutation workload used to demonstrate and test end-to-end CDC ingestion and Iceberg synchronization; **distilled** → `specs/000-product-baseline`
-- `scripts` — Operational CLI, orchestration, compaction, health-check, and verification scripts managing the PostgreSQL CDC to RisingWave to Lakekeeper Iceberg pipeline; **distilled** → `specs/000-product-baseline`
-- `sql` — Declarative SQL definitions for the generic PostgreSQL CDC publication and the RisingWave telemetry streaming pipeline into Apache Iceberg; **distilled** → `specs/000-product-baseline`
+- `scripts` — Operational CLI, orchestration, encrypted R2 backup/restore, one-shot/scheduled compaction, role synchronization, static security invariant checks, health-check, and verification scripts managing Day-1 production, managed LanceDB, and the Phase-2 CDC-to-Iceberg pipeline; **distilled** → `specs/000-product-baseline`
+- `sql` — Declarative SQL definitions for the generic PostgreSQL CDC publication and the env-parameterized RisingWave telemetry streaming pipeline into Apache Iceberg; **distilled** → `specs/000-product-baseline`
 
 ---
 
@@ -31,12 +31,13 @@
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `config/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
 <!-- blueprint:code path=config sha=2ae498647b6551446fe36e6c36b0533592036efe -->
 
-Static runtime configuration for the PostgreSQL OLTP database and RisingWave streaming engine, tuned for MicroVM deployment and native logical CDC replication. At a glance:
+Static runtime configuration for Day-1 production PostgreSQL (4 GB VPS), local/Phase-2 PostgreSQL CDC and RisingWave streaming engine tuning, and the Phase-2 non-PHI CDC allowlist. At a glance:
 
-- **PostgreSQL CDC tuning** — Configures logical WAL replication (`wal_level = logical`, 10 replication slots/senders) and MicroVM memory limits (`shared_buffers = 128MB`, `max_connections = 50`).
-- **RisingWave engine tuning** — Sets streaming checkpoint cadence (`checkpoint_interval_ms = 10000`, `min_checkpoint_interval_ms = 1000`), shared storage buffers, and barrier reads for batch queries.
+- **Day-1 production PostgreSQL tuning & TLS auth** — `config/postgres/postgresql.prod.conf` disables logical replication (`wal_level = replica`), enables mandatory TLS (`ssl = on`), and bounds memory for a 4 GB shared VPS (`shared_buffers = 128MB`, `max_connections = 50`, <=512 MB container limit); `config/postgres/pg_hba.prod.conf` enforces `hostssl` + `scram-sha-256` and rejects `hostnossl`.
+- **Phase-2 non-PHI CDC allowlist** — `config/cdc_allowlist.example.txt` defines the explicit schema-qualified non-PHI table allowlist replacing `--schema all` auto-ingestion.
+- **Local / Phase-2 PostgreSQL CDC & RisingWave tuning** — `config/postgres/postgresql.conf` configures logical WAL replication (`wal_level = logical`, 10 replication slots/senders) and MicroVM memory limits; RisingWave config sets streaming checkpoint cadence (`checkpoint_interval_ms = 10000`, `min_checkpoint_interval_ms = 1000`), shared storage buffers, and barrier reads for batch queries.
 
-For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-005). Do not restate those details here — this section indexes the spec.
+For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-005, FR-045–FR-047, FR-049, FR-058). Do not restate those details here — this section indexes the spec.
 ---
 
 ## docker
@@ -44,16 +45,15 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `docker/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
 <!-- blueprint:code path=docker sha=c977dd7ca237bebf9782bee11f99a363c27ed139 -->
 
-Custom container images and initialization hooks for PostgreSQL 16 + Apache AGE, scheduled Iceberg/LanceDB compaction, MinIO bucket bootstrapping, and Lakekeeper/Context Engine database provisioning. At a glance:
+Hardened, version-pinned, non-root custom container images and initialization hooks for PostgreSQL 16 + Apache AGE, encrypted R2 backups, scheduled Iceberg/LanceDB compaction, MinIO bucket bootstrapping, and Lakekeeper/Context Engine database provisioning. At a glance:
 
-- **PostgreSQL 16 + Apache AGE image & init** — Builds PG16 with Apache AGE (`docker/postgres/Dockerfile`) and idempotently provisions `context_engine`, `context_engine_rw`/`context_engine_ro`, and `context_graph` (`init-context-engine.sql`).
-
-- **Compactor daemon image** — Builds a Python 3.12 image with `pyiceberg`, `pyarrow`, `duckdb` (`httpfs`/`iceberg` extensions), `lancedb`, `boto3`, `psql`, and `cron`, safely writing shell-escaped runtime env vars to `0600` `/etc/compactor.env` (preserving cloud IAM/STS).
-- **Compaction schedule** — Defaults to hourly execution of `/scripts/run_compaction.sh` via cron (overridable by validated `$COMPACT_CRON`).
-- **MinIO bucket bootstrap** — Alpine container that polls MinIO liveness (bounded retries), enforces `LANCEDB_BUCKET != S3_BUCKET`, and idempotently creates both `s3://${S3_BUCKET}` and `s3://${LANCEDB_BUCKET}`.
+- **PostgreSQL 16 + Apache AGE image & least-privilege init** — Builds pinned PG16 with Apache AGE (`docker/postgres/Dockerfile`, runs as non-root `postgres`), idempotently provisions Day-1 least-privilege service roles (`migrator`, `api_app`, `agents_app`) via `init-prod-roles.sh`, and provisions `context_engine`, `context_engine_rw`/`context_engine_ro`, and `context_graph` via env-parameterized `init-context-engine.sh` + `init-context-engine.sql` (zero hardcoded SQL passwords).
+- **Encrypted R2 backup & restore image** — `docker/backup/Dockerfile` builds a pinned, non-root image with `pg_dump`, `age`/`gpg`, and AWS CLI v2 for one-shot nightly encrypted PostgreSQL backups to Cloudflare R2 (`kubo-backups`) and restore verification.
+- **Hardened compactor image** — `docker/compactor/Dockerfile` builds a pinned `python:3.12.9-slim-bookworm` non-root image with exact pinned `requirements.txt` (`pyiceberg`, `pyarrow`, `duckdb`, `lancedb`, `boto3`), `psql`, and `supercronic` (replacing root `cron`), safely writing shell-escaped runtime env vars to `0600` `/etc/compactor.env` (preserving cloud IAM/STS) and supporting both scheduled Phase-2 compaction and Day-1 one-shot R2 LanceDB compaction.
+- **MinIO bucket bootstrap** — Pinned `alpine:3.20.6` non-root container (`docker/minio-init/Dockerfile`) that polls MinIO liveness (bounded retries), enforces `LANCEDB_BUCKET != S3_BUCKET`, and idempotently creates both `s3://${S3_BUCKET}` and `s3://${LANCEDB_BUCKET}`.
 - **Lakekeeper catalog DB** — PostgreSQL init SQL that creates the dedicated `lakekeeper` database for the Iceberg REST catalog.
 
-For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-001, FR-004, FR-027). Do not restate those details here — this section indexes the spec.
+For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-001, FR-004, FR-027, FR-042–FR-044, FR-048, FR-050, FR-055, FR-059–FR-061). Do not restate those details here — this section indexes the spec.
 ---
 
 ## examples
@@ -75,15 +75,15 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `scripts/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
 <!-- blueprint:code path=scripts sha=580162ebb8c842a223b3b96f2af561668b9b9f85 -->
 
-Operational CLI, orchestration, compaction, health-check, and verification scripts managing the PostgreSQL CDC to RisingWave to Lakekeeper Iceberg pipeline, managed LanceDB, and Apache AGE Context Engine checks (`check_context_engine.sh`). At a glance:
+Operational CLI, orchestration, encrypted R2 backup/restore, compaction, role synchronization, static security invariant checks, health-check, and verification scripts managing Day-1 production, managed LanceDB, Apache AGE Context Engine checks (`check_context_engine.sh`), and the Phase-2 CDC-to-Iceberg pipeline. At a glance:
 
-- **Dynamic pipeline manager** — Introspects PostgreSQL schemas, maps types (`PG_TO_RW_TYPE_MAP`), bootstraps the Lakekeeper warehouse, and manages `register-table`, `sync-all`, `list-tables`, `drop-table`, `compact-table`, and `ensure-warehouse`.
-- **Initialization & seeding** — `init_pipeline.sh` bootstraps the CDC publication and syncs all schemas; `seed_data.sh` applies the e-commerce schema, syncs RisingWave, and loads sample mutations.
-- **Iceberg & LanceDB compaction & cleanup** — `run_compaction.sh` vacuums active RisingWave Iceberg sinks, runs `compact_lakekeeper.py` for Iceberg compaction/expiration, and runs `compact_lancedb.py` for managed LanceDB fragment compaction and 7-day retention pruning (`delete_unverified=False`).
+- **Day-1 backup, restore & role management** — `backup_postgres.sh` creates client-side `age`/`gpg`-encrypted PostgreSQL dumps uploaded with SHA-256 checksums to Cloudflare R2 (`kubo-backups`, 14-day retention pruning, unconditional temp cleanup); `verify_restore.sh` downloads, verifies, decrypts, restores, and validates backups; `sync_prod_roles.sh` idempotently reconciles and rotates Day-1 least-privilege role passwords; `test_prod_profile.sh` verifies Day-1 TLS, roles, `wal_level = replica`, memory bounds, and backup/restore.
+- **Dynamic pipeline manager & non-PHI allowlist** — `manage_pipeline.py` and `init_pipeline.sh` enforce strict SQL identifier validation and explicit non-PHI table allowlists (`--allowlist` / `--allowlist-file`, replacing `--schema all` auto-ingestion), map PostgreSQL types (`PG_TO_RW_TYPE_MAP`), bootstrap the Lakekeeper warehouse, and manage `register-table`, `sync-all`, `list-tables`, `drop-table`, `compact-table`, and `ensure-warehouse`; `apply_telemetry_pipeline.sh` runs `sql/01_telemetry_streaming_pipeline.sql` with env-parameterized credentials.
+- **Iceberg & LanceDB compaction** — `run_compaction.sh` vacuums active RisingWave Iceberg sinks, runs `compact_lakekeeper.py` (honoring `RETENTION_DAYS` cutoff `now(UTC) - timedelta(days=RETENTION_DAYS)` while preserving the live snapshot), and runs `compact_lancedb.py` (`delete_unverified=False`, 7-day retention); `run_lancedb_compaction_job.sh` executes daily one-shot Day-1 LanceDB compaction against Cloudflare R2 (`kubo-lancedb`, HTTPS-only, bucket isolation).
 - **Managed LanceDB CLI** — `manage_lancedb.py` provides domain-agnostic `ensure-storage`, `create-table` (declarative JSON schema), `list-tables`, `inspect-table`, `create-index`, `compact-table`, and `drop-table` subcommands with host/container fallback.
-- **Health & reconciliation tests** — `check_health.sh` inspects container status, `pg_replication_slots`, Lakekeeper HTTP health, table sync matrix, and managed LanceDB storage/tables; `test_reconciliation.sh` verifies row-count parity across all `pg_cdc_publication` tables, and `test_lancedb.sh` verifies end-to-end LanceDB lifecycle, hybrid search, and concurrent-read compaction.
+- **Security invariants, health & reconciliation tests** — `check_security_invariants.sh` enforces zero `:latest` tags, zero `0.0.0.0` prod/cloud bindings, zero hardcoded fallback secrets, and non-root `USER` across custom Dockerfiles; `check_health.sh`, `test_reconciliation.sh`, and `test_lancedb.sh` verify stack health, CDC row-count parity, and end-to-end LanceDB lifecycle.
 
-For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-007–FR-028, FR-033–FR-036). Do not restate those details here — this section indexes the spec.
+For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-007–FR-028, FR-033–FR-041, FR-048, FR-050–FR-058, FR-062). Do not restate those details here — this section indexes the spec.
 ---
 
 ## sql
@@ -91,13 +91,13 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `sql/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
 <!-- blueprint:code path=sql sha=e2711d9a6c38751051c0963dd6f69e7ec692f543 -->
 
-Declarative SQL definitions for the generic PostgreSQL CDC publication and the RisingWave telemetry streaming pipeline into Apache Iceberg. At a glance:
+Declarative SQL definitions for the generic PostgreSQL CDC publication and the env-parameterized RisingWave telemetry streaming pipeline into Apache Iceberg. At a glance:
 
 - **CDC publication bootstrap** — Idempotently creates the `pg_cdc_publication` logical publication in PostgreSQL.
-- **Telemetry streaming views** — Declares `pg_cdc_source`, watermarked CDC table `telemetry_telemetry_event_staging_source`, and 5-minute tumbling materialized views (`mv_error_spikes_5m`, `mv_network_p95_5m`) with serving indexes.
+- **Telemetry streaming views** — Declares `pg_cdc_source`, watermarked CDC table `telemetry_telemetry_event_staging_source`, and 5-minute tumbling materialized views (`mv_error_spikes_5m`, `mv_network_p95_5m`) with serving indexes, injecting database and S3 credentials via `psql` variables (zero hardcoded secrets).
 - **Iceberg telemetry sink** — Streams telemetry events via append-only `iceberg_telemetry_sink` to the Lakekeeper REST catalog (`telemetry.events`) backed by MinIO/S3.
 
-For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-011, FR-029–FR-032). Do not restate those details here — this section indexes the spec.
+For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-011, FR-029–FR-032, FR-055). Do not restate those details here — this section indexes the spec.
 ---
 
 ## Architecture — subsystem relations

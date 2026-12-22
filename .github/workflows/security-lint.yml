@@ -1,0 +1,115 @@
+name: Security, Lint & Unit Checks
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-and-lint:
+    name: Security Invariants, Lint, Compose & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python Lint & Security Tools
+        run: pip install --no-cache-dir ruff==0.9.9 bandit==1.8.3 pytest==8.3.5
+
+      - name: Static Security Invariants Check
+        run: |
+          chmod +x scripts/check_security_invariants.sh
+          ./scripts/check_security_invariants.sh
+
+      - name: ShellCheck on All Shell Scripts
+        run: |
+          shellcheck -x scripts/*.sh docker/postgres/*.sh docker/minio-init/*.sh
+
+      - name: Ruff Lint on Python Scripts & Tests
+        run: ruff check scripts/ tests/
+
+      - name: Bandit Security Scan on Python Scripts
+        run: bandit -r scripts/ -ll
+
+      - name: Hadolint on Compactor Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: docker/compactor/Dockerfile
+          failure-threshold: error
+
+      - name: Hadolint on Backup Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: docker/backup/Dockerfile
+          failure-threshold: error
+
+      - name: Hadolint on MinIO-Init Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: docker/minio-init/Dockerfile
+          failure-threshold: error
+
+      - name: Hadolint on Postgres Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: docker/postgres/Dockerfile
+          failure-threshold: error
+
+      - name: Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Validate Docker Compose Configs & Fail-Fast Secret Guards
+        run: |
+          # Local dev compose validates cleanly with .env.example
+          docker compose --env-file .env.example -f docker-compose.yml config -q
+
+          # Day-1 prod and Phase-2 cloud compose MUST fail fast when secrets are omitted
+          if docker compose -f docker-compose.prod.yml config -q 2>/dev/null; then
+            echo "ERROR: docker-compose.prod.yml did not fail fast on missing secrets" >&2
+            exit 1
+          fi
+          if docker compose -f docker-compose.cloud.yml config -q 2>/dev/null; then
+            echo "ERROR: docker-compose.cloud.yml did not fail fast on missing secrets" >&2
+            exit 1
+          fi
+
+          # Day-1 prod validates cleanly when explicit secrets are supplied
+          env \
+            POSTGRES_USER=postgres POSTGRES_PASSWORD=dummy POSTGRES_DB=oltp \
+            POSTGRES_TLS_CERT_DIR=/tmp \
+            POSTGRES_MIGRATOR_PASSWORD=dummy POSTGRES_API_APP_PASSWORD=dummy \
+            POSTGRES_AGENTS_APP_PASSWORD=dummy CONTEXT_ENGINE_RW_PASSWORD=dummy \
+            CONTEXT_ENGINE_RO_PASSWORD=dummy \
+            BACKUP_R2_ENDPOINT=https://example.r2.cloudflarestorage.com \
+            BACKUP_R2_ACCESS_KEY_ID=dummy BACKUP_R2_SECRET_ACCESS_KEY=dummy \
+            S3_ENDPOINT=https://example.r2.cloudflarestorage.com \
+            AWS_ACCESS_KEY_ID=dummy AWS_SECRET_ACCESS_KEY=dummy \
+            docker compose -f docker-compose.prod.yml --profile ops config -q
+
+          # Phase-2 cloud validates cleanly when explicit secrets are supplied
+          env \
+            POSTGRES_USER=postgres POSTGRES_PASSWORD=dummy POSTGRES_DB=oltp \
+            CONTEXT_ENGINE_RW_PASSWORD=dummy CONTEXT_ENGINE_RO_PASSWORD=dummy \
+            LAKEKEEPER_ENCRYPTION_KEY=dummy \
+            AWS_ACCESS_KEY_ID=dummy AWS_SECRET_ACCESS_KEY=dummy \
+            S3_BUCKET=warehouse LANCEDB_BUCKET=kubo-lancedb \
+            docker compose -f docker-compose.cloud.yml config -q
+
+      - name: Run Python Unit & Security Contract Tests
+        run: pytest -v tests/

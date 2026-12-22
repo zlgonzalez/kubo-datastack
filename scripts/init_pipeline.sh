@@ -32,8 +32,15 @@ docker compose exec -T postgres env PGPASSWORD="${POSTGRES_PASSWORD}" \
     psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" < "${ROOT_DIR}/sql/00_init_cdc_infrastructure.sql"
 echo "✓ Base CDC infrastructure and publication initialized."
 
-echo "=== [2/3] Auto-Synchronizing Existing Application Tables ==="
-python3 "${SCRIPT_DIR}/manage_pipeline.py" sync-all --schema all
+echo "=== [2/3] Synchronizing Application Tables ==="
+if [ -n "${CDC_TABLE_ALLOWLIST:-}" ] || [ -n "${CDC_ALLOWLIST_FILE:-}" ]; then
+    python3 "${SCRIPT_DIR}/manage_pipeline.py" sync-all
+elif [ "${KUBO_ENV:-}" = "local" ]; then
+    python3 "${SCRIPT_DIR}/manage_pipeline.py" sync-all --schema all --allow-all-schemas
+else
+    echo "ERROR: CDC_TABLE_ALLOWLIST or CDC_ALLOWLIST_FILE is required when KUBO_ENV='${KUBO_ENV:-<unset>}'." >&2
+    exit 2
+fi
 
 echo "=== [3/3] Ensuring Managed LanceDB Storage ==="
 run_manage_lancedb ensure-storage

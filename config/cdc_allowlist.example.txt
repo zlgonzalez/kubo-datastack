@@ -1,0 +1,15 @@
+# ==============================================================================
+# Phase-2 Deferred Analytics: Explicit Non-PHI CDC Table Allowlist
+# ==============================================================================
+# One schema-qualified table per line (`schema.table`). Blank lines and `#`
+# comments are ignored.
+#
+# SECURITY GUARDRAIL:
+# Never list tables containing PHI/PII here. Phase-2 CDC synchronization rejects
+# blanket `--schema all` ingestion and ONLY registers tables explicitly listed
+# in this allowlist (or via CDC_TABLE_ALLOWLIST / --allowlist).
+# ==============================================================================
+
+# Example non-PHI operational / telemetry tables:
+# telemetry.telemetry_event_staging
+# public.app_feature_flags

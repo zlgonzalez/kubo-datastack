@@ -16,10 +16,10 @@ or >0 delete files by:
 """
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 import sys
-from typing import List, Optional
+from typing import Optional
 
 import duckdb
 import pyarrow as pa
@@ -91,6 +91,10 @@ def make_catalog(cfg: dict) -> RestCatalog:
     )
 
 
+def _sql_lit(value: str) -> str:
+    return value.replace("'", "''")
+
+
 def make_duckdb(cfg: dict) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
     for ext in ("httpfs", "iceberg"):
@@ -102,20 +106,20 @@ def make_duckdb(cfg: dict) -> duckdb.DuckDBPyConnection:
         f"""
         CREATE SECRET (
             TYPE S3,
-            KEY_ID '{cfg["aws_access_key_id"]}',
-            SECRET '{cfg["aws_secret_access_key"]}',
-            ENDPOINT '{endpoint_no_scheme}',
+            KEY_ID '{_sql_lit(cfg["aws_access_key_id"])}',
+            SECRET '{_sql_lit(cfg["aws_secret_access_key"])}',
+            ENDPOINT '{_sql_lit(endpoint_no_scheme)}',
             URL_STYLE '{url_style}',
             USE_SSL {use_ssl},
-            REGION '{cfg["s3_region"]}'
+            REGION '{_sql_lit(cfg["s3_region"])}'
         );
         """
     )
     con.execute(
         f"""
-        ATTACH '{cfg["warehouse"]}' AS lk (
+        ATTACH '{_sql_lit(cfg["warehouse"])}' AS lk (
             TYPE ICEBERG,
-            ENDPOINT '{cfg["lakekeeper_uri"]}',
+            ENDPOINT '{_sql_lit(cfg["lakekeeper_uri"])}',
             AUTHORIZATION_TYPE 'none',
             ACCESS_DELEGATION_MODE 'none'
         );
@@ -145,8 +149,45 @@ def _ensure_container_io(tbl, cfg: dict) -> None:
         tbl.io = load_file_io(io_props, tbl.metadata_location)
 
 
-def compact_tables(target_table: Optional[str] = None, dry_run: bool = False) -> int:
+def parse_retention_days(cli_value: Optional[int] = None) -> int:
+    """Parse and validate RETENTION_DAYS (>= 0 integer); exit 2 on invalid input."""
+    raw = cli_value if cli_value is not None else os.getenv("RETENTION_DAYS", "7")
+    try:
+        if isinstance(raw, bool):
+            raise ValueError("boolean not allowed")
+        val = int(str(raw).strip())
+    except ValueError:
+        print(f"ERROR: Invalid RETENTION_DAYS '{raw}': must be a non-negative integer.", file=sys.stderr)
+        sys.exit(2)
+    if val < 0:
+        print(f"ERROR: Invalid RETENTION_DAYS '{val}': must be >= 0.", file=sys.stderr)
+        sys.exit(2)
+    return val
+
+
+def compute_retention_cutoff(retention_days: int, now: Optional[datetime] = None) -> datetime:
+    """Return UTC cutoff timestamp (now - retention_days)."""
+    ref = now if now is not None else datetime.now(timezone.utc)
+    return ref - timedelta(days=retention_days)
+
+
+def has_expired_snapshots(snapshots, current_snapshot_id: int, cutoff: datetime) -> bool:
+    """Return True if at least one non-current snapshot predates cutoff."""
+    cutoff_ms = int(cutoff.timestamp() * 1000)
+    return any(
+        s.snapshot_id != current_snapshot_id and s.timestamp_ms < cutoff_ms
+        for s in snapshots
+    )
+
+
+def compact_tables(
+    target_table: Optional[str] = None,
+    dry_run: bool = False,
+    retention_days: Optional[int] = None,
+) -> int:
     cfg = get_config()
+    eff_retention_days = parse_retention_days(retention_days)
+    cutoff = compute_retention_cutoff(eff_retention_days)
     catalog = make_catalog(cfg)
     namespaces = sorted(".".join(ns) for ns in catalog.list_namespaces())
 
@@ -189,87 +230,96 @@ def compact_tables(target_table: Optional[str] = None, dry_run: bool = False) ->
     skipped = 0
     failed = 0
 
-    for namespace, name in selected:
-        ident = (namespace, name)
-        try:
-            tbl = catalog.load_table(ident)
-            _ensure_container_io(tbl, cfg)
-            snap = tbl.current_snapshot()
-            if snap is None:
-                skipped += 1
-                continue
-
-            props = snap.summary.additional_properties if snap.summary else {}
-            data_files = int(props.get("total-data-files", 0))
-            delete_files = int(props.get("total-delete-files", 0))
-            manifests = snap.manifests(tbl.io)
-            delete_manifests = sum(1 for m in manifests if m.content == ManifestContent.DELETES)
-            snap_count = len(tbl.metadata.snapshots)
-
-            needs_compact = data_files > 1 or delete_files > 0 or delete_manifests > 0
-            needs_expire = snap_count > 1
-
-            if not needs_compact and not needs_expire:
-                skipped += 1
-                continue
-
-            if dry_run:
-                print(
-                    f"[dry-run] Would maintain {namespace}.{name} "
-                    f"(data={data_files}, del={delete_files}, del_manifests={delete_manifests}, snaps={snap_count})"
-                )
-                continue
-
-            if needs_compact:
-                if con is None:
-                    con = make_duckdb(cfg)
-
-                print(
-                    f"[*] Compacting {namespace}.{name} "
-                    f"(data={data_files}, del={delete_files}, del_manifests={delete_manifests})..."
-                )
-                rel = con.sql(f'SELECT * FROM lk."{namespace}"."{name}"')
-                raw_arrow = rel.to_arrow_table() if hasattr(rel, "to_arrow_table") else rel.fetch_arrow_table()
-                aligned = align_arrow_to_iceberg(raw_arrow, tbl.schema())
-                row_count = aligned.num_rows
-
-                # Zero out stale delete-file counters inherited from RisingWave's
-                # VACUUM FULL / upsert snapshots (which drop delete manifests
-                # without decrementing summary totals).
-                snap_props = {}
-                if delete_files > 0:
-                    snap_props["removed-delete-files"] = str(delete_files)
-                pos_deletes = int(props.get("total-position-deletes", 0))
-                if pos_deletes > 0:
-                    snap_props["removed-position-deletes"] = str(pos_deletes)
-                eq_deletes = int(props.get("total-equality-deletes", 0))
-                if eq_deletes > 0:
-                    snap_props["removed-equality-deletes"] = str(eq_deletes)
-
-                tbl.overwrite(aligned, snapshot_properties=snap_props)
-                tbl.refresh()
+    try:
+        for namespace, name in selected:
+            ident = (namespace, name)
+            try:
+                tbl = catalog.load_table(ident)
                 _ensure_container_io(tbl, cfg)
-                new_snap = tbl.current_snapshot()
-                new_props = new_snap.summary.additional_properties if new_snap and new_snap.summary else {}
-                new_data = int(new_props.get("total-data-files", 0))
-                new_del = int(new_props.get("total-delete-files", 0))
-                print(
-                    f"✓ Compacted {namespace}.{name}: {row_count} live rows | "
-                    f"data {data_files}->{new_data}, del {delete_files}->{new_del}"
-                )
+                snap = tbl.current_snapshot()
+                if snap is None:
+                    skipped += 1
+                    continue
 
-            if len(tbl.metadata.snapshots) > 1:
-                before_snaps = len(tbl.metadata.snapshots)
-                tbl.maintenance.expire_snapshots().older_than(datetime.now(timezone.utc)).commit()
-                tbl.refresh()
-                _ensure_container_io(tbl, cfg)
-                after_snaps = len(tbl.metadata.snapshots)
-                print(f"✓ Expired snapshots for {namespace}.{name}: snaps {before_snaps}->{after_snaps}")
+                props = snap.summary.additional_properties if snap.summary else {}
+                data_files = int(props.get("total-data-files", 0))
+                delete_files = int(props.get("total-delete-files", 0))
+                manifests = snap.manifests(tbl.io)
+                delete_manifests = sum(1 for m in manifests if m.content == ManifestContent.DELETES)
+                snap_count = len(tbl.metadata.snapshots)
 
-            compacted += 1
-        except Exception as e:
-            print(f"✗ Failed to compact {namespace}.{name}: {e}", file=sys.stderr)
-            failed += 1
+                needs_compact = data_files > 1 or delete_files > 0 or delete_manifests > 0
+                needs_expire = has_expired_snapshots(tbl.metadata.snapshots, snap.snapshot_id, cutoff)
+
+                if not needs_compact and not needs_expire:
+                    skipped += 1
+                    continue
+
+                if dry_run:
+                    print(
+                        f"[dry-run] Would maintain {namespace}.{name} "
+                        f"(data={data_files}, del={delete_files}, del_manifests={delete_manifests}, "
+                        f"snaps={snap_count}, retention_days={eff_retention_days})"
+                    )
+                    continue
+
+                if needs_compact:
+                    if con is None:
+                        con = make_duckdb(cfg)
+
+                    print(
+                        f"[*] Compacting {namespace}.{name} "
+                        f"(data={data_files}, del={delete_files}, del_manifests={delete_manifests})..."
+                    )
+                    rel = con.sql(f'SELECT * FROM lk."{namespace}"."{name}"')  # nosec B608 -- namespace/name come from PyIceberg catalog metadata
+                    raw_arrow = rel.to_arrow_table() if hasattr(rel, "to_arrow_table") else rel.fetch_arrow_table()
+                    aligned = align_arrow_to_iceberg(raw_arrow, tbl.schema())
+                    row_count = aligned.num_rows
+
+                    # Zero out stale delete-file counters inherited from RisingWave's
+                    # VACUUM FULL / upsert snapshots (which drop delete manifests
+                    # without decrementing summary totals).
+                    snap_props = {}
+                    if delete_files > 0:
+                        snap_props["removed-delete-files"] = str(delete_files)
+                    pos_deletes = int(props.get("total-position-deletes", 0))
+                    if pos_deletes > 0:
+                        snap_props["removed-position-deletes"] = str(pos_deletes)
+                    eq_deletes = int(props.get("total-equality-deletes", 0))
+                    if eq_deletes > 0:
+                        snap_props["removed-equality-deletes"] = str(eq_deletes)
+
+                    tbl.overwrite(aligned, snapshot_properties=snap_props)
+                    tbl.refresh()
+                    _ensure_container_io(tbl, cfg)
+                    new_snap = tbl.current_snapshot()
+                    new_props = new_snap.summary.additional_properties if new_snap and new_snap.summary else {}
+                    new_data = int(new_props.get("total-data-files", 0))
+                    new_del = int(new_props.get("total-delete-files", 0))
+                    print(
+                        f"✓ Compacted {namespace}.{name}: {row_count} live rows | "
+                        f"data {data_files}->{new_data}, del {delete_files}->{new_del}"
+                    )
+
+                cur_snap = tbl.current_snapshot()
+                if cur_snap is not None and has_expired_snapshots(tbl.metadata.snapshots, cur_snap.snapshot_id, cutoff):
+                    before_snaps = len(tbl.metadata.snapshots)
+                    tbl.maintenance.expire_snapshots().older_than(cutoff).commit()
+                    tbl.refresh()
+                    _ensure_container_io(tbl, cfg)
+                    after_snaps = len(tbl.metadata.snapshots)
+                    print(
+                        f"✓ Expired snapshots older than {eff_retention_days}d for {namespace}.{name}: "
+                        f"snaps {before_snaps}->{after_snaps}"
+                    )
+
+                compacted += 1
+            except Exception as e:
+                print(f"✗ Failed to compact {namespace}.{name}: {e}", file=sys.stderr)
+                failed += 1
+    finally:
+        if con is not None:
+            con.close()
 
     print(
         f"Lakekeeper compaction summary: {compacted} compacted, "
@@ -284,8 +334,20 @@ def main() -> None:
     )
     parser.add_argument("--table", default=None, help="Specific table name to compact")
     parser.add_argument("--dry-run", action="store_true", help="Only list tables needing compaction")
+    parser.add_argument(
+        "--retention-days",
+        type=int,
+        default=None,
+        help="Snapshot retention window in days (defaults to RETENTION_DAYS env or 7)",
+    )
     args = parser.parse_args()
-    sys.exit(compact_tables(target_table=args.table, dry_run=args.dry_run))
+    sys.exit(
+        compact_tables(
+            target_table=args.table,
+            dry_run=args.dry_run,
+            retention_days=args.retention_days,
+        )
+    )
 
 
 if __name__ == "__main__":

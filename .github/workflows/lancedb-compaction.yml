@@ -1,0 +1,58 @@
+name: Daily LanceDB Compaction (Cloudflare R2)
+
+on:
+  schedule:
+    # Daily at 03:00 UTC (off-peak, zero VPS idle memory overhead)
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      table:
+        description: "Optional specific LanceDB table name to compact"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  compact-lancedb:
+    name: Compact kubo-lancedb on Cloudflare R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production-lancedb
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "docker/compactor/requirements.txt"
+
+      - name: Install Pinned Python Dependencies
+        run: pip install --no-cache-dir -r docker/compactor/requirements.txt
+
+      - name: Run One-Shot LanceDB Compaction
+        env:
+          KUBO_ENV: prod
+          S3_ENDPOINT: ${{ secrets.R2_S3_ENDPOINT }}
+          S3_REGION: auto
+          S3_PATH_STYLE_ACCESS: "true"
+          AWS_ACCESS_KEY_ID: ${{ secrets.LANCEDB_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.LANCEDB_R2_SECRET_ACCESS_KEY }}
+          LANCEDB_BUCKET: ${{ vars.LANCEDB_BUCKET || 'kubo-lancedb' }}
+          LANCEDB_URI: s3://${{ vars.LANCEDB_BUCKET || 'kubo-lancedb' }}
+          LANCEDB_ALLOW_HTTP: "false"
+          LANCEDB_RETENTION_DAYS: ${{ vars.LANCEDB_RETENTION_DAYS || '7' }}
+          BACKUP_R2_BUCKET: ${{ vars.BACKUP_R2_BUCKET || 'kubo-backups' }}
+          INPUT_TABLE: ${{ inputs.table }}
+        run: |
+          ARGS=()
+          if [ -n "${INPUT_TABLE:-}" ]; then
+            ARGS+=(--table "${INPUT_TABLE}")
+          fi
+          chmod +x scripts/run_lancedb_compaction_job.sh
+          ./scripts/run_lancedb_compaction_job.sh "${ARGS[@]}"

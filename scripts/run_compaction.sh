@@ -15,12 +15,15 @@ if [ -f "${ROOT_DIR}/.env" ]; then
     set +a
 fi
 
-if [ -f /etc/compactor.env ]; then
-    set -a
-    # shellcheck disable=SC1091
-    source /etc/compactor.env
-    set +a
-fi
+for env_candidate in /tmp/compactor.env /etc/compactor.env; do
+    if [ -f "${env_candidate}" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        source "${env_candidate}"
+        set +a
+        break
+    fi
+done
 
 TARGET_TABLE="${1:-}"
 if [ -n "${TARGET_TABLE}" ] && [[ ! "${TARGET_TABLE}" =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,63}(\.[a-zA-Z][a-zA-Z0-9_-]{0,63})?$ ]]; then

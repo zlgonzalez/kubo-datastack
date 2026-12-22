@@ -190,12 +190,39 @@ The entire stack is configured with container memory reservations and limits tot
 | `make test` | Run automated multi-table reconciliation test (depends on `init` and `seed-example`) |
 | `make logs` | Tail logs across all stack containers |
 | `make clean` | Stop all containers and wipe local volumes |
+| `make up-prod` | Start Day-1 minimal production profile (≤512 MB PostgreSQL, TLS, internal network) |
+| `make down-prod` | Stop Day-1 production profile |
+| `make prod-backup` | Run one-shot encrypted PostgreSQL backup to Cloudflare R2 (`kubo-backups`) |
+| `make prod-verify-restore` | Download, decrypt, and verify restore of the latest R2 backup |
+| `make prod-lancedb-compact` | Run one-shot daily LanceDB compaction on Cloudflare R2 (`kubo-lancedb`) |
+| `make prod-sync-roles` | Idempotently sync or rotate Day-1 least-privilege PostgreSQL roles |
+| `make test-prod` | Run Day-1 production profile integration verification |
+| `make lint-security` | Run static security invariants and Python unit/contract tests |
+
+---
+
+## Day-1 Cost-Optimized Production Profile (4 GB VPS — Option B)
+
+For Day-1 launch on a single 4 GB shared VPS, `docker-compose.prod.yml` runs **only** PostgreSQL 16 + Apache AGE (capped at `512M` RAM) and defers RisingWave, Lakekeeper, and Iceberg analytics to Phase 2:
+
+- **Network & TLS**: Zero host `0.0.0.0` port bindings; PostgreSQL joins `kubo_internal` exclusively and enforces TLS (`hostssl` + `scram-sha-256`, rejecting `hostnossl`).
+- **WAL Disk Hygiene**: Uses `config/postgres/postgresql.prod.conf` with `wal_level = replica` and `max_replication_slots = 0` (no logical WAL bloat or `REPLICA IDENTITY FULL`).
+- **Least-Privilege Roles**: `docker/postgres/init-prod-roles.sh` and `docker/postgres/init-context-engine.sh` provision non-superuser `migrator`, `api_app` (`elderly-microservices`), `agents_app` (`kubo-agents`), `context_engine_rw`, and `context_engine_ro` from mandatory environment secrets.
+- **Encrypted Nightly Backups (`kubo-backups`)**: `scripts/backup_postgres.sh` streams `pg_dump -Fc` directly into `age` (asymmetric public key — VPS never holds the decryption key) or `gpg`, uploads to Cloudflare R2 with `.sha256` checksums, and prunes backups older than 14 days. Verify restores anytime via `make prod-verify-restore` or `.github/workflows/verify-restore.yml`.
+- **Daily One-Shot LanceDB Compaction (`kubo-lancedb`)**: Runs via `make prod-lancedb-compact` (host cron/systemd timer) or `.github/workflows/lancedb-compaction.yml` with `LANCEDB_ALLOW_HTTP=false`, keeping **0 MB** of idle compactor RAM on the VPS.
+
+### Phase-2 Deferred Analytics Prerequisites
+
+Before activating `docker-compose.cloud.yml` on a dedicated analytics host in Phase 2:
+1. Supply all required secrets (`LAKEKEEPER_ENCRYPTION_KEY`, DB/Context Engine role passwords, S3/R2 credentials) — Compose fails fast if any are missing.
+2. Configure an explicit non-PHI table allowlist in `config/cdc_allowlist.txt` or `CDC_TABLE_ALLOWLIST` (`--schema all` is disabled by default and blocked in `prod`/`cloud`).
+3. Ports `5432`, `8181`, `4566`, and `5691` bind to `127.0.0.1` only. Before exposing Lakekeeper or RisingWave beyond loopback/SSH tunnel, enable **Lakekeeper OIDC** (`LAKEKEEPER__OPENID_PROVIDER_URI`, `LAKEKEEPER__OPENID_AUDIENCE`) and **RisingWave authentication + TLS**.
 
 ---
 
 ## Continuous Integration (GitHub Actions)
 
-An automated end-to-end CI pipeline is provided in [`.github/workflows/test.yml`](.github/workflows/test.yml).
+An automated end-to-end CI pipeline is provided in [`.github/workflows/test.yml`](.github/workflows/test.yml), alongside security, lint, compose-validation, and unit-test gates in [`.github/workflows/security-lint.yml`](.github/workflows/security-lint.yml).
 
 On every push or pull request, the workflow:
 1. Provisions an `ubuntu-latest` runner with Python 3.12 and Docker.

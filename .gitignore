@@ -24,8 +24,14 @@ profile.cov
 go.work
 go.work.sum
 
-# env file
+# env files & secrets
 .env
+.env.prod
+.env.cloud
+*.key
+*.crt
+*.pem
+*.age
 
 # Editor/IDE
 # .idea/
@@ -39,3 +45,5 @@ go.work.sum
 # Python
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.review-reports/

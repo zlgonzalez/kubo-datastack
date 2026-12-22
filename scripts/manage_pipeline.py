@@ -6,6 +6,7 @@ and configures RisingWave CDC source tables and Iceberg sinks.
 """
 
 import os
+import re
 import sys
 import argparse
 import subprocess
@@ -13,6 +14,52 @@ import json
 import urllib.request
 import urllib.error
 from typing import List, Dict, Optional, Tuple
+
+PG_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
+
+
+def validate_identifier(value: str, label: str = "identifier") -> str:
+    """Strictly validate a PostgreSQL/RisingWave SQL identifier to prevent injection."""
+    if not isinstance(value, str) or not PG_IDENT_RE.match(value):
+        raise ValueError(
+            f"Invalid PostgreSQL {label} '{value}': must match ^[a-zA-Z_][a-zA-Z0-9_]{{0,62}}$"
+        )
+    return value
+
+
+def parse_allowlist(
+    allowlist_csv: Optional[str] = None,
+    allowlist_file: Optional[str] = None,
+) -> List[Tuple[str, str]]:
+    """Parse explicit non-PHI `schema.table` allowlist from CSV string and/or file."""
+    raw_entries: List[str] = []
+    if allowlist_csv:
+        for item in allowlist_csv.split(","):
+            item = item.strip()
+            if item:
+                raw_entries.append(item)
+    if allowlist_file:
+        with open(allowlist_file, "r", encoding="utf-8") as fh:
+            for line in fh:
+                cleaned = line.split("#", 1)[0].strip()
+                if cleaned:
+                    raw_entries.append(cleaned)
+
+    parsed: List[Tuple[str, str]] = []
+    seen = set()
+    for entry in raw_entries:
+        if "." not in entry or entry.count(".") != 1:
+            raise ValueError(
+                f"Allowlist entry '{entry}' must be schema-qualified as 'schema.table'"
+            )
+        schema_name, table_name = (part.strip() for part in entry.split(".", 1))
+        validate_identifier(schema_name, "schema")
+        validate_identifier(table_name, "table")
+        pair = (schema_name, table_name)
+        if pair not in seen:
+            seen.add(pair)
+            parsed.append(pair)
+    return parsed
 
 # Type mapping dictionary: PostgreSQL -> RisingWave Source SQL Type
 PG_TO_RW_TYPE_MAP = {
@@ -135,6 +182,8 @@ def map_column_type(data_type: str, udt_name: str) -> str:
     return "VARCHAR"
 
 def introspect_table(table_name: str, schema: str = "public") -> Dict:
+    validate_identifier(schema, "schema")
+    validate_identifier(table_name, "table")
     # 1. Query Columns
     col_sql = f"""
     SELECT 
@@ -156,7 +205,7 @@ def introspect_table(table_name: str, schema: str = "public") -> Dict:
     ) pk ON c.column_name = pk.column_name
     WHERE c.table_schema = '{schema}' AND c.table_name = '{table_name}'
     ORDER BY c.ordinal_position;
-    """
+    """  # nosec B608 -- schema and table_name validated by validate_identifier()
     out = run_pg_query(col_sql)
     if not out:
         raise ValueError(f"Table '{schema}.{table_name}' was not found in PostgreSQL.")
@@ -168,7 +217,7 @@ def introspect_table(table_name: str, schema: str = "public") -> Dict:
             continue
         parts = line.split("|")
         if len(parts) >= 5:
-            col_name, dt, udt, nullable, is_pk = parts[0], parts[1], parts[2], parts[3], parts[4]
+            col_name, dt, udt, _nullable, is_pk = parts[0], parts[1], parts[2], parts[3], parts[4]
             rw_type = map_column_type(dt, udt)
             columns.append({
                 "name": col_name,
@@ -219,10 +268,17 @@ def _reconcile_warehouse_endpoint(base_url: str, warehouse: Dict, endpoint: str,
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as _:
+        with _safe_urlopen(req, timeout=10) as _:
             print(f"✓ Updated Lakekeeper warehouse '{warehouse.get('name')}': endpoint {current} -> {endpoint}, sts-enabled={profile.get('sts-enabled')}")
     except urllib.error.HTTPError as e:
         print(f"Note: Could not update warehouse S3 endpoint: {e} {e.read().decode('utf-8', 'replace')}")
+
+def _safe_urlopen(req_or_url, timeout: int = 5):
+    url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"Unsupported URL scheme for Lakekeeper request: {url!r}")
+    return urllib.request.urlopen(req_or_url, timeout=timeout)  # nosec B310 -- scheme restricted to http/https above
+
 
 def ensure_warehouse_cli():
     """Bootstrap/create/reconcile the Lakekeeper warehouse (used by `make up`)."""
@@ -231,7 +287,7 @@ def ensure_warehouse_cli():
     deadline = time.time() + 60
     while True:
         try:
-            with urllib.request.urlopen(f"{cfg['lakekeeper_admin_url']}/health", timeout=3) as _:
+            with _safe_urlopen(f"{cfg['lakekeeper_admin_url']}/health", timeout=3) as _:
                 break
         except Exception:
             if time.time() > deadline:
@@ -255,7 +311,7 @@ def ensure_lakekeeper_warehouse():
             data=json.dumps({"accept-terms-of-use": True}).encode("utf-8"),
             headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(req, timeout=3) as _:
+        with _safe_urlopen(req, timeout=3) as _:
             pass
     except Exception:
         pass
@@ -272,7 +328,7 @@ def ensure_lakekeeper_warehouse():
     # 2. Check existing warehouses and create if absent
     try:
         req = urllib.request.Request(f"{base_url}/management/v1/warehouse")
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with _safe_urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             for w in data.get("warehouses", []):
                 if w.get("name") == wh_name:
@@ -301,7 +357,7 @@ def ensure_lakekeeper_warehouse():
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(create_req, timeout=5) as _:
+        with _safe_urlopen(create_req, timeout=5) as _:
             print(f"✓ Initialized Lakekeeper warehouse '{wh_name}'.")
         _lakekeeper_initialized = True
     except Exception as e:
@@ -368,7 +424,7 @@ def register_table(
         END IF;
     END $$;
     ALTER PUBLICATION pg_cdc_publication ADD TABLE {schema}.{table_name};
-    """
+    """  # nosec B608 -- schema and table_name validated by validate_identifier()
     try:
         run_pg_query(pg_prep)
     except Exception as e:
@@ -433,23 +489,82 @@ def get_target_schemas(schema: str) -> List[str]:
               AND nspname NOT IN ('information_schema', 'rw_catalog', 'lakekeeper')
             ORDER BY nspname;
         """)
-        return [s.strip() for s in out.splitlines() if s.strip()]
+        return [validate_identifier(s.strip(), "schema") for s in out.splitlines() if s.strip()]
     if "," in schema:
-        return [s.strip() for s in schema.split(",") if s.strip()]
-    return [schema]
+        return [validate_identifier(s.strip(), "schema") for s in schema.split(",") if s.strip()]
+    return [validate_identifier(schema.strip(), "schema")]
 
 def sync_all(
-    schema: str = "public",
+    schema: Optional[str] = None,
+    background_ddl: Optional[bool] = None,
+    parallelism: Optional[int] = None,
+    allowlist_csv: Optional[str] = None,
+    allowlist_file: Optional[str] = None,
+    allow_all_schemas: bool = False,
+):
+    load_env_defaults()
+    kubo_env = os.getenv("KUBO_ENV", "").strip().lower()
+
+    if allow_all_schemas:
+        if kubo_env != "local":
+            print(
+                f"ERROR: --allow-all-schemas is only permitted when KUBO_ENV=local (got '{kubo_env or '<unset>'}'). "
+                "Provide an explicit non-PHI table allowlist via --allowlist, "
+                "--allowlist-file, CDC_TABLE_ALLOWLIST, or CDC_ALLOWLIST_FILE.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        target_spec = schema or "all"
+        schemas = get_target_schemas(target_spec)
+        for target_schema in schemas:
+            _sync_discovered_schema(
+                target_schema,
+                background_ddl=background_ddl,
+                parallelism=parallelism,
+            )
+        return
+
+    resolved_csv = allowlist_csv if allowlist_csv is not None else os.getenv("CDC_TABLE_ALLOWLIST", "").strip()
+    resolved_file = allowlist_file if allowlist_file is not None else os.getenv("CDC_ALLOWLIST_FILE", "").strip()
+
+    try:
+        entries = parse_allowlist(
+            allowlist_csv=resolved_csv or None,
+            allowlist_file=resolved_file or None,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: Invalid CDC non-PHI allowlist: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    if not entries:
+        print(
+            "ERROR: Explicit non-PHI CDC table allowlist is required (blanket `--schema all` "
+            "is disabled by default). Set CDC_TABLE_ALLOWLIST='schema.table,...', "
+            "CDC_ALLOWLIST_FILE=config/cdc_allowlist.txt, or pass --allowlist. "
+            "(For local dev only, pass --allow-all-schemas.)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    print(f"[*] Synchronizing {len(entries)} allowlisted non-PHI table(s)...")
+    for target_schema, table_name in entries:
+        try:
+            register_table(
+                table_name,
+                target_schema,
+                background_ddl=background_ddl,
+                parallelism=parallelism,
+            )
+        except Exception as e:
+            print(f"⚠️  Skipping table '{target_schema}.{table_name}': {e}")
+
+
+def _sync_discovered_schema(
+    target_schema: str,
     background_ddl: Optional[bool] = None,
     parallelism: Optional[int] = None,
 ):
-    schemas = get_target_schemas(schema)
-    if len(schemas) > 1:
-        for s in schemas:
-            sync_all(s, background_ddl=background_ddl, parallelism=parallelism)
-        return
-
-    target_schema = schemas[0]
+    validate_identifier(target_schema, "schema")
     print(f"[*] Discovering all candidate application tables in '{target_schema}' schema...")
     lakekeeper_exclude = ""
     if target_schema == "public":
@@ -476,7 +591,7 @@ def sync_all(
       AND tablename NOT LIKE '_sqlx_%'
       {lakekeeper_exclude}
     ORDER BY tablename;
-    """
+    """  # nosec B608 -- target_schema validated by validate_identifier()
     out = run_pg_query(list_sql)
     if not out:
         print(f"No user tables found in PostgreSQL schema '{target_schema}'.")
@@ -534,14 +649,8 @@ def list_tables(schema: str = "public"):
           AND c.relname NOT LIKE '_sqlx_%'
           {lakekeeper_exclude}
         ORDER BY c.relname;
-    """)
+    """)  # nosec B608 -- target_schema validated by validate_identifier()
     
-    rw_tables_raw = run_rw_query("SELECT name FROM rw_catalog.rw_tables;")
-    rw_sinks_raw = run_rw_query("SELECT name FROM rw_catalog.rw_sinks;")
-
-    rw_tables = set(t.strip() for t in rw_tables_raw.splitlines() if t.strip())
-    rw_sinks = set(s.strip() for s in rw_sinks_raw.splitlines() if s.strip())
-
     print(f"{'Table Name':<28} | {'In Publication':<15} | {'RW Source Table':<28} | {'RW Iceberg Sink':<28}")
     print("-" * 105)
     for line in pg_tables_raw.splitlines():
@@ -551,12 +660,12 @@ def list_tables(schema: str = "public"):
         rw_prefix = f"{target_schema}_" if target_schema != "public" else ""
         src_name = f"{rw_prefix}{tbl}_source"
         sink_name = f"{rw_prefix}{tbl}_iceberg_sink"
-        has_src = "YES" if (src_name in rw_tables or f"{tbl}_source" in rw_tables) else "NO"
-        has_sink = "YES" if (sink_name in rw_sinks or f"{tbl}_iceberg_sink" in rw_sinks) else "NO"
         qualified_name = f"{target_schema}.{tbl}"
         print(f"{qualified_name:<28} | {in_pub:<15} | {src_name:<28} | {sink_name:<28}")
 
 def drop_table(table_name: str, schema: str = "public"):
+    validate_identifier(schema, "schema")
+    validate_identifier(table_name, "table")
     print(f"[*] Deregistering table '{schema}.{table_name}' from pipeline...")
     rw_prefix = f"{schema}_" if schema != "public" else ""
     rw_sink_name = f"{rw_prefix}{table_name}_iceberg_sink"
@@ -597,6 +706,7 @@ def compact_table(table_name: Optional[str] = None):
                 print(f"Error maintaining '{sink}': {e}")
 
     if table_name:
+        validate_identifier(table_name, "table")
         sink_name = f"{table_name}_iceberg_sink"
         _run_vacuum(sink_name)
     else:
@@ -620,8 +730,11 @@ def main():
     reg_parser.add_argument("--parallelism", type=int, default=None, help="Explicit RisingWave streaming_parallelism for created jobs")
 
     # sync-all
-    sync_parser = subparsers.add_parser("sync-all", help="Auto-discover and register all candidate tables in schema")
-    sync_parser.add_argument("--schema", default="public", help="PostgreSQL schema name (default: public)")
+    sync_parser = subparsers.add_parser("sync-all", help="Register allowlisted non-PHI tables (or local dev discovery)")
+    sync_parser.add_argument("--schema", default=None, help="PostgreSQL schema name (only with --allow-all-schemas)")
+    sync_parser.add_argument("--allowlist", default=None, help="Comma-separated non-PHI schema.table allowlist")
+    sync_parser.add_argument("--allowlist-file", default=None, help="Path to newline-separated non-PHI allowlist file")
+    sync_parser.add_argument("--allow-all-schemas", action="store_true", help="Local dev only: enable schema-wide auto-discovery")
     sync_parser.add_argument("--no-background-ddl", action="store_true", help="Wait synchronously for sink backfill instead of using BACKGROUND_DDL")
     sync_parser.add_argument("--parallelism", type=int, default=None, help="Explicit RisingWave streaming_parallelism for created jobs")
 
@@ -643,21 +756,47 @@ def main():
 
     args = parser.parse_args()
 
-    if args.command == "ensure-warehouse":
-        ensure_warehouse_cli()
-
-    if args.command == "register-table":
-        bg = False if args.no_background_ddl else None
-        register_table(args.table, args.schema, background_ddl=bg, parallelism=args.parallelism)
-    elif args.command == "sync-all":
-        bg = False if args.no_background_ddl else None
-        sync_all(args.schema, background_ddl=bg, parallelism=args.parallelism)
-    elif args.command == "list-tables":
-        list_tables(args.schema)
-    elif args.command == "drop-table":
-        drop_table(args.table, args.schema)
-    elif args.command == "compact-table":
-        compact_table(args.table)
+    try:
+        if args.command == "ensure-warehouse":
+            ensure_warehouse_cli()
+        elif args.command == "register-table":
+            load_env_defaults()
+            validate_identifier(args.schema, "schema")
+            validate_identifier(args.table, "table")
+            kubo_env = os.getenv("KUBO_ENV", "").strip().lower()
+            if kubo_env != "local":
+                allowed = parse_allowlist(
+                    allowlist_csv=os.getenv("CDC_TABLE_ALLOWLIST", "").strip() or None,
+                    allowlist_file=os.getenv("CDC_ALLOWLIST_FILE", "").strip() or None,
+                )
+                if (args.schema, args.table) not in allowed:
+                    print(
+                        f"ERROR: Table '{args.schema}.{args.table}' is not in the non-PHI CDC allowlist "
+                        f"(KUBO_ENV='{kubo_env or '<unset>'}'). Add it to CDC_TABLE_ALLOWLIST or CDC_ALLOWLIST_FILE.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
+            bg = False if args.no_background_ddl else None
+            register_table(args.table, args.schema, background_ddl=bg, parallelism=args.parallelism)
+        elif args.command == "sync-all":
+            bg = False if args.no_background_ddl else None
+            sync_all(
+                schema=args.schema,
+                background_ddl=bg,
+                parallelism=args.parallelism,
+                allowlist_csv=args.allowlist,
+                allowlist_file=args.allowlist_file,
+                allow_all_schemas=args.allow_all_schemas,
+            )
+        elif args.command == "list-tables":
+            list_tables(args.schema)
+        elif args.command == "drop-table":
+            drop_table(args.table, args.schema)
+        elif args.command == "compact-table":
+            compact_table(args.table)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
 
 if __name__ == "__main__":
     main()

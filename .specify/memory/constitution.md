@@ -1,53 +1,35 @@
-# [PROJECT_NAME] Constitution
-<!-- Example: Spec Constitution, TaskFlow Constitution, etc. -->
+# kubo-datastack Constitution
 
 ## Core Principles
 
-### [PRINCIPLE_1_NAME]
-<!-- Example: I. Library-First -->
-[PRINCIPLE_1_DESCRIPTION]
-<!-- Example: Every feature starts as a standalone library; Libraries must be self-contained, independently testable, documented; Clear purpose required - no organizational-only libraries -->
+### I. Security & Least Privilege by Default
+Every production and cloud deployment profile MUST enforce encryption in transit (TLS/HTTPS), least-privilege non-superuser database roles, private or loopback-only network bindings, non-root container execution, and fail-fast secret validation. Hardcoded fallback keys, default SQL passwords, and wildcard public port bindings are prohibited in production and cloud profiles.
 
-### [PRINCIPLE_2_NAME]
-<!-- Example: II. CLI Interface -->
-[PRINCIPLE_2_DESCRIPTION]
-<!-- Example: Every library exposes functionality via CLI; Text in/out protocol: stdin/args → stdout, errors → stderr; Support JSON + human-readable formats -->
+### II. Cost-Optimized & Resource-Bounded Profiles
+Deployment profiles MUST match their target infrastructure footprint. Day-1 production targets a single 4 GB VPS with strict container memory ceilings (≤512 MB for PostgreSQL) and zero always-on maintenance or analytics daemons; heavy streaming/lakehouse components (RisingWave, Lakekeeper, Iceberg compactors) remain isolated in deferred Phase-2 profiles.
 
-### [PRINCIPLE_3_NAME]
-<!-- Example: III. Test-First (NON-NEGOTIABLE) -->
-[PRINCIPLE_3_DESCRIPTION]
-<!-- Example: TDD mandatory: Tests written → User approved → Tests fail → Then implement; Red-Green-Refactor cycle strictly enforced -->
+### III. Reproducible & Pinned Supply Chain
+All container base images, third-party service images, and Python dependencies MUST use explicit pinned versions (zero `:latest` tags). Automated CI checks MUST lint shell scripts, Python code, Dockerfiles, and Compose manifests and scan for leaked secrets before merge.
 
-### [PRINCIPLE_4_NAME]
-<!-- Example: IV. Integration Testing -->
-[PRINCIPLE_4_DESCRIPTION]
-<!-- Example: Focus areas requiring integration tests: New library contract tests, Contract changes, Inter-service communication, Shared schemas -->
+### IV. Verified Data Durability & PHI Isolation
+Production databases MUST be protected by automated client-side encrypted off-host backups with repeatable, documented restore verification. Any analytics or CDC pipeline MUST use an explicit non-PHI table allowlist rather than blanket multi-schema auto-ingestion, and MUST honor configured retention windows during snapshot expiration.
 
-### [PRINCIPLE_5_NAME]
-<!-- Example: V. Observability, VI. Versioning & Breaking Changes, VII. Simplicity -->
-[PRINCIPLE_5_DESCRIPTION]
-<!-- Example: Text I/O ensures debuggability; Structured logging required; Or: MAJOR.MINOR.BUILD format; Or: Start simple, YAGNI principles -->
+### V. Local Developer Ergonomics & Domain-Agnostic Contracts
+Hardening production and cloud profiles MUST preserve fast, self-contained local developer workflows (`make up`, `make test`, `make test-lancedb`, `make test-age`) without coupling `kubo-datastack` to consumer-specific application schemas.
 
-## [SECTION_2_NAME]
-<!-- Example: Additional Constraints, Security Requirements, Performance Standards, etc. -->
+## Operational & Quality Standards
 
-[SECTION_2_CONTENT]
-<!-- Example: Technology stack requirements, compliance standards, deployment policies, etc. -->
-
-## [SECTION_3_NAME]
-<!-- Example: Development Workflow, Review Process, Quality Gates, etc. -->
-
-[SECTION_3_CONTENT]
-<!-- Example: Code review requirements, testing gates, deployment approval process, etc. -->
+- All operational scripts MUST use `set -euo pipefail` (Bash) or explicit exit codes (`0` success, `1` runtime failure, `2` configuration/validation error) in Python.
+- Database initialization and role provisioning MUST be idempotent and safe to re-run against existing data volumes.
+- Temporary backup or compaction artifacts MUST be cleaned up unconditionally via `trap` / `finally` handlers.
 
 ## Governance
-<!-- Example: Constitution supersedes all other practices; Amendments require documentation, approval, migration plan -->
 
-[GOVERNANCE_RULES]
-<!-- Example: All PRs/reviews must verify compliance; Complexity must be justified; Use [GUIDANCE_FILE] for runtime development guidance -->
+- This constitution supersedes ad-hoc deployment practices across `kubo-datastack`.
+- All pull requests MUST pass CI security, lint, and unit/integration verification gates before merge.
+- Amendments require updating this file and synchronizing any impacted baseline specs.
 
-**Version**: [CONSTITUTION_VERSION] | **Ratified**: [RATIFICATION_DATE] | **Last Amended**: [LAST_AMENDED_DATE]
-<!-- Example: Version: 2.1.1 | Ratified: 2025-06-13 | Last Amended: 2025-07-16 -->
+**Version**: 1.0.0 | **Ratified**: 2026-12-21 | **Last Amended**: 2026-12-21
 
 <!-- KUBO_SPEC_SYNC_RULE_START -->
 ## Open Feature Spec Synchronization (NON-NEGOTIABLE)

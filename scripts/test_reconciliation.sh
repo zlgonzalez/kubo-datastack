@@ -82,7 +82,7 @@ for entry in ${TABLES}; do
     # Wait for CDC streaming convergence (up to 15s)
     RECONCILED=false
     RW_COUNT=0
-    for attempt in $(seq 1 15); do
+    for _ in $(seq 1 15); do
         RW_COUNT=$(query_risingwave "SELECT COUNT(*) FROM ${rw_source};")
         if [ "${PG_COUNT}" -eq "${RW_COUNT}" ]; then
             RECONCILED=true
