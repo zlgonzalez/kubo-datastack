@@ -23,13 +23,14 @@
 - `examples` — Sample e-commerce OLTP schema and transactional mutation workload used to demonstrate and test end-to-end CDC ingestion and Iceberg synchronization; **distilled** → `specs/000-product-baseline`
 - `scripts` — Operational CLI, orchestration, encrypted R2 backup/restore, one-shot/scheduled compaction, role synchronization, static security invariant checks, health-check, and verification scripts managing Day-1 production, managed LanceDB, and the Phase-2 CDC-to-Iceberg pipeline; **distilled** → `specs/000-product-baseline`
 - `sql` — Declarative SQL definitions for the generic PostgreSQL CDC publication and the env-parameterized RisingWave telemetry streaming pipeline into Apache Iceberg; **distilled** → `specs/000-product-baseline`
+- `tests` — Python unit and security contract test suites covering Day-1 production profile invariants, GitHub Actions workflow configuration guards, Iceberg snapshot retention parsing, and Phase-2 non-PHI CDC allowlist/identifier enforcement; **distilled** → `specs/000-product-baseline`
 
 ---
 
 ## config
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `config/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=config sha=2ae498647b6551446fe36e6c36b0533592036efe -->
+<!-- blueprint:code path=config sha=f686b79c91cd3898470abc6614e7a231cb4ced0f -->
 
 Static runtime configuration for Day-1 production PostgreSQL (4 GB VPS), local/Phase-2 PostgreSQL CDC and RisingWave streaming engine tuning, and the Phase-2 non-PHI CDC allowlist. At a glance:
 
@@ -43,7 +44,7 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## docker
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `docker/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=docker sha=c977dd7ca237bebf9782bee11f99a363c27ed139 -->
+<!-- blueprint:code path=docker sha=07433ac37016b9c85396c501448328c7d9ac894a -->
 
 Hardened, version-pinned, non-root custom container images and initialization hooks for PostgreSQL 16 + Apache AGE, encrypted R2 backups, scheduled Iceberg/LanceDB compaction, MinIO bucket bootstrapping, and Lakekeeper/Context Engine database provisioning. At a glance:
 
@@ -73,7 +74,7 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## scripts
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `scripts/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=scripts sha=580162ebb8c842a223b3b96f2af561668b9b9f85 -->
+<!-- blueprint:code path=scripts sha=508997c9092337399b51fef3ce394bad9a9e9d2f -->
 
 Operational CLI, orchestration, encrypted R2 backup/restore, compaction, role synchronization, static security invariant checks, health-check, and verification scripts managing Day-1 production, managed LanceDB, Apache AGE Context Engine checks (`check_context_engine.sh`), and the Phase-2 CDC-to-Iceberg pipeline. At a glance:
 
@@ -89,7 +90,7 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## sql
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `sql/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=sql sha=e2711d9a6c38751051c0963dd6f69e7ec692f543 -->
+<!-- blueprint:code path=sql sha=bb330e841436f3dbc15f24894f183c7b9e681054 -->
 
 Declarative SQL definitions for the generic PostgreSQL CDC publication and the env-parameterized RisingWave telemetry streaming pipeline into Apache Iceberg. At a glance:
 
@@ -98,6 +99,19 @@ Declarative SQL definitions for the generic PostgreSQL CDC publication and the e
 - **Iceberg telemetry sink** — Streams telemetry events via append-only `iceberg_telemetry_sink` to the Lakekeeper REST catalog (`telemetry.events`) backed by MinIO/S3.
 
 For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-011, FR-029–FR-032, FR-055). Do not restate those details here — this section indexes the spec.
+---
+
+## tests
+<!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
+> **Distilled — owned by `specs/000-product-baseline` (implemented at `tests/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
+<!-- blueprint:code path=tests sha=fd5ab591e271a3e6b51b09893448145928cccf8a -->
+
+Python unit and security contract test suites executed locally and by `.github/workflows/security-lint.yml`. At a glance:
+
+- **Day-1 production & security invariants** — `tests/test_day1_and_security_invariants.py` verifies Day-1 PostgreSQL tuning/TLS/role boundaries, non-root pinned Dockerfiles, loopback-only Phase-2 port bindings, fail-fast secret validation in `scripts/run_lancedb_compaction_job.sh`, and fail-closed/opt-in-skip guard contracts in `.github/workflows/lancedb-compaction.yml` and `.github/workflows/verify-restore.yml`.
+- **Iceberg retention & CDC allowlist tests** — `tests/test_compact_lakekeeper.py` and `tests/test_manage_pipeline.py` validate `RETENTION_DAYS` cutoff math, SQL identifier regex enforcement, and explicit non-PHI CDC allowlist parsing.
+
+For behavioral requirements and acceptance scenarios, see `specs/000-product-baseline/spec.md` (FR-044–FR-062). Do not restate those details here — this section indexes the spec.
 ---
 
 ## Architecture — subsystem relations
@@ -113,7 +127,7 @@ the check gate (endpoints on the map, evidence tracked in git).
 | scripts | uses | examples | Loads the sample e-commerce schema and mutation seed SQL into PostgreSQL for CDC testing |
 | scripts | uses | sql | Applies sql/00_init_cdc_infrastructure.sql during pipeline bootstrap and inspects/compacts RisingWave telemetry views and sinks |
 
-<!-- blueprint:relation from=docker to=scripts kind=uses evidence=docker/compactor/Dockerfile#run_compaction.sh -->
+<!-- blueprint:relation from=docker to=scripts kind=uses evidence=docker/compactor/entrypoint.sh#run_compaction.sh -->
 <!-- blueprint:relation from=scripts to=docker kind=uses evidence=scripts/run_compaction.sh#/etc/compactor.env -->
 <!-- blueprint:relation from=scripts to=examples kind=uses evidence=scripts/seed_data.sh#examples/ecommerce/schema.sql -->
 <!-- blueprint:relation from=scripts to=sql kind=uses evidence=scripts/init_pipeline.sh#00_init_cdc_infrastructure.sql -->
