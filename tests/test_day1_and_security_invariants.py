@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -75,6 +79,160 @@ class TestBackupsAndLanceDbJobs(unittest.TestCase):
         self.assertIn("LANCEDB_BUCKET=kubo-lancedb", env_prod)
         self.assertIn("LANCEDB_ALLOW_HTTP=false", env_prod)
 
+    def test_lancedb_compaction_job_fails_fast_with_exit_2_on_missing_or_invalid_config(self) -> None:
+        script = str(REPO_ROOT / "scripts/run_lancedb_compaction_job.sh")
+        base_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "S3_ENDPOINT": "https://example.r2.cloudflarestorage.com",
+            "AWS_ACCESS_KEY_ID": "test-key",
+            "AWS_SECRET_ACCESS_KEY": "test-secret",
+            "LANCEDB_BUCKET": "kubo-lancedb",
+            "LANCEDB_ALLOW_HTTP": "false",
+            "BACKUP_R2_BUCKET": "kubo-backups",
+        }
+
+        for missing_var in ("S3_ENDPOINT", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+            for bad_val in (None, "", "   "):
+                env = {k: v for k, v in base_env.items() if k != missing_var}
+                if bad_val is not None:
+                    env[missing_var] = bad_val
+                res = subprocess.run(["bash", script], env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 2, f"Expected exit 2 when {missing_var}={bad_val!r}")
+                self.assertIn(f"CONFIG ERROR: {missing_var} is required", res.stderr)
+
+        http_env = {**base_env, "S3_ENDPOINT": "http://user:pass@example.r2.cloudflarestorage.com"}
+        res = subprocess.run(["bash", script], env=http_env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("must use https://", res.stderr)
+        self.assertNotIn("user:pass", res.stderr)
+
+        allow_http_env = {**base_env, "LANCEDB_ALLOW_HTTP": "true"}
+        res = subprocess.run(["bash", script], env=allow_http_env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("LANCEDB_ALLOW_HTTP=false", res.stderr)
+
+        bad_uri_env = {**base_env, "LANCEDB_URI": "https://example.r2.cloudflarestorage.com/kubo-lancedb"}
+        res = subprocess.run(["bash", script], env=bad_uri_env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("must use s3:// scheme", res.stderr)
+
+        uri_collision_env = {**base_env, "LANCEDB_URI": "s3://kubo-backups/prefix"}
+        res = subprocess.run(["bash", script], env=uri_collision_env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("isolated from BACKUP_R2_BUCKET", res.stderr)
+
+        collision_env = {**base_env, "LANCEDB_BUCKET": "kubo-backups"}
+        res = subprocess.run(["bash", script], env=collision_env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("isolated from BACKUP_R2_BUCKET", res.stderr)
+
+    def _assert_workflow_guard_contract(
+        self,
+        rel_path: str,
+        required_secrets: tuple[str, ...],
+        expected_notice_substr: str,
+        partial_missing_secret: str,
+    ) -> None:
+        wf = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+
+        # Concurrency group prevents overlapping scheduled/manual runs
+        self.assertRegex(wf, r"(?m)^concurrency:\s*$")
+        self.assertRegex(wf, r"(?m)^\s+cancel-in-progress:\s*false\s*$")
+
+        # Dynamically verify EVERY step after `check_config` is gated on `configured == 'true'`
+        steps_match = re.search(r"(?m)^    steps:\n(.*)", wf, flags=re.DOTALL)
+        self.assertIsNotNone(steps_match, f"Could not locate steps block in {rel_path}")
+        step_blocks = re.split(r"(?m)^      - name: ", steps_match.group(1))[1:]
+        self.assertGreaterEqual(len(step_blocks), 2, f"Expected >=2 steps in {rel_path}")
+        self.assertIn("id: check_config", step_blocks[0])
+
+        gate_expr = "if: steps.check_config.outputs.configured == 'true'"
+        for idx, block in enumerate(step_blocks[1:], start=2):
+            self.assertIn(gate_expr, block, f"Step #{idx} in {rel_path} is not gated on check_config")
+
+        # Verify `check_config` binds only boolean presence flags (never raw secrets) in `env:`
+        check_step = step_blocks[0]
+        self.assertIn("EVENT_NAME: ${{ github.event_name }}", check_step)
+        self.assertIn("ALLOW_UNCONFIGURED_SCHEDULE_SKIP: ${{ vars.ALLOW_UNCONFIGURED_SCHEDULE_SKIP }}", check_step)
+        for secret in required_secrets:
+            self.assertIn(f"HAS_{secret}: ${{{{ secrets.{secret} != '' }}}}", check_step)
+            self.assertNotIn(f"${{{{ secrets.{secret} }}}}", check_step)
+
+        match = re.search(r"run:\s*\|\n((?:[ ]{10}.*\n|\n)+)", check_step, flags=re.DOTALL)
+        self.assertIsNotNone(match, f"Could not locate check_config run block in {rel_path}")
+        step_script = textwrap.dedent(match.group(1))
+
+        def run_guard(extra_env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], str]:
+            with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as gh_out:
+                env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "GITHUB_OUTPUT": gh_out.name,
+                    **extra_env,
+                }
+                proc = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step_script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                gh_out.seek(0)
+                return proc, gh_out.read().strip()
+
+        all_false = {f"HAS_{s}": "false" for s in required_secrets}
+        all_true = {f"HAS_{s}": "true" for s in required_secrets}
+
+        # 1. Scheduled run with all secrets unset + opt-in skip enabled -> skips cleanly (exit 0)
+        proc, out = run_guard({"EVENT_NAME": "schedule", "ALLOW_UNCONFIGURED_SCHEDULE_SKIP": "true", **all_false})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(out, "configured=false")
+        self.assertIn(expected_notice_substr, proc.stdout)
+
+        # 2. Scheduled run with all secrets unset + opt-in skip unset/false -> fails closed (exit 2)
+        for skip_val in ("", "false"):
+            proc, out = run_guard(
+                {"EVENT_NAME": "schedule", "ALLOW_UNCONFIGURED_SCHEDULE_SKIP": skip_val, **all_false}
+            )
+            self.assertEqual(proc.returncode, 2, f"Expected fail-closed exit 2 when skip={skip_val!r}")
+            self.assertEqual(out, "configured=false")
+            self.assertIn("::error::Missing required", proc.stdout)
+
+        # 3. Manual workflow_dispatch with all secrets unset (even with opt-in skip=true) -> fails fast (exit 2)
+        proc, out = run_guard(
+            {"EVENT_NAME": "workflow_dispatch", "ALLOW_UNCONFIGURED_SCHEDULE_SKIP": "true", **all_false}
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(out, "configured=false")
+        self.assertIn("::error::Missing required", proc.stdout)
+
+        # 4. Partial secrets (all but one present) on schedule even with skip=true -> fails fast (exit 2)
+        partial = {**all_true, f"HAS_{partial_missing_secret}": "false"}
+        proc, out = run_guard({"EVENT_NAME": "schedule", "ALLOW_UNCONFIGURED_SCHEDULE_SKIP": "true", **partial})
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(out, "configured=false")
+        self.assertIn(partial_missing_secret, proc.stdout)
+
+        # 5. All secrets present -> proceeds (exit 0, configured=true)
+        proc, out = run_guard({"EVENT_NAME": "schedule", **all_true})
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(out, "configured=true")
+
+    def test_lancedb_compaction_workflow_config_guard_behavior(self) -> None:
+        self._assert_workflow_guard_contract(
+            ".github/workflows/lancedb-compaction.yml",
+            ("R2_S3_ENDPOINT", "LANCEDB_R2_ACCESS_KEY_ID", "LANCEDB_R2_SECRET_ACCESS_KEY"),
+            "::notice::Skipping scheduled LanceDB compaction",
+            "LANCEDB_R2_SECRET_ACCESS_KEY",
+        )
+
+    def test_verify_restore_workflow_config_guard_behavior(self) -> None:
+        self._assert_workflow_guard_contract(
+            ".github/workflows/verify-restore.yml",
+            ("BACKUP_R2_ENDPOINT", "BACKUP_R2_ACCESS_KEY_ID", "BACKUP_R2_SECRET_ACCESS_KEY", "BACKUP_AGE_IDENTITY"),
+            "::notice::Skipping scheduled backup restore verification",
+            "BACKUP_AGE_IDENTITY",
+        )
+
 
 class TestPhase2HardeningAndContainerSecurity(unittest.TestCase):
     """US4 & US5 (FR-011..FR-020): Phase-2 safety guards, non-root containers, pinned deps, CI."""
@@ -143,13 +301,13 @@ class TestPhase2HardeningAndContainerSecurity(unittest.TestCase):
             for line in content.splitlines():
                 if re.match(r"^\s*run:\s*", line):
                     in_run = True
-                    self.assertNotIn("${{ inputs.", line, f"Direct inputs interpolation in {rel}")
+                    self.assertNotIn("${{", line, f"Direct GHA expression interpolation in {rel}")
                     continue
                 if in_run:
                     if re.match(r"^\s{0,6}\S", line):
                         in_run = False
                     else:
-                        self.assertNotIn("${{ inputs.", line, f"Direct inputs interpolation in {rel}: {line}")
+                        self.assertNotIn("${{", line, f"Direct GHA expression interpolation in {rel}: {line}")
 
 
 if __name__ == "__main__":

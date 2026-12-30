@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: verify-restore
+  cancel-in-progress: false
+
 jobs:
   verify-restore:
     name: Decrypt & Restore Latest R2 Backup
@@ -26,15 +30,57 @@ jobs:
     environment: production-restore-verify
 
     steps:
+      - name: Check Cloudflare R2 Configuration
+        id: check_config
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ALLOW_UNCONFIGURED_SCHEDULE_SKIP: ${{ vars.ALLOW_UNCONFIGURED_SCHEDULE_SKIP }}
+          HAS_BACKUP_R2_ENDPOINT: ${{ secrets.BACKUP_R2_ENDPOINT != '' }}
+          HAS_BACKUP_R2_ACCESS_KEY_ID: ${{ secrets.BACKUP_R2_ACCESS_KEY_ID != '' }}
+          HAS_BACKUP_R2_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_R2_SECRET_ACCESS_KEY != '' }}
+          HAS_BACKUP_AGE_IDENTITY: ${{ secrets.BACKUP_AGE_IDENTITY != '' }}
+        run: |
+          set -euo pipefail
+          REQUIRED_SECRETS=(
+            BACKUP_R2_ENDPOINT
+            BACKUP_R2_ACCESS_KEY_ID
+            BACKUP_R2_SECRET_ACCESS_KEY
+            BACKUP_AGE_IDENTITY
+          )
+          MISSING=()
+          for secret_name in "${REQUIRED_SECRETS[@]}"; do
+            flag_var="HAS_${secret_name}"
+            [ "${!flag_var:-false}" = "true" ] || MISSING+=("${secret_name}")
+          done
+
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "configured=false" >> "${GITHUB_OUTPUT}"
+          if [ "${#MISSING[@]}" -eq "${#REQUIRED_SECRETS[@]}" ] \
+            && [ "${EVENT_NAME:-}" = "schedule" ] \
+            && [ "${ALLOW_UNCONFIGURED_SCHEDULE_SKIP:-false}" = "true" ]; then
+            echo "::notice::Skipping scheduled backup restore verification: Cloudflare R2 / backup secrets (${MISSING[*]}) are not configured in the 'production-restore-verify' GitHub Environment (ALLOW_UNCONFIGURED_SCHEDULE_SKIP=true)."
+            exit 0
+          fi
+
+          echo "::error::Missing required secret(s) in the 'production-restore-verify' GitHub Environment: ${MISSING[*]}"
+          exit 2
+
       - name: Checkout repository
+        if: steps.check_config.outputs.configured == 'true'
         uses: actions/checkout@v4
 
       - name: Install age & AWS CLI
+        if: steps.check_config.outputs.configured == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends age awscli
 
       - name: Run Restore Verification
+        if: steps.check_config.outputs.configured == 'true'
         env:
           BACKUP_R2_ENDPOINT: ${{ secrets.BACKUP_R2_ENDPOINT }}
           BACKUP_R2_BUCKET: ${{ vars.BACKUP_R2_BUCKET || 'kubo-backups' }}

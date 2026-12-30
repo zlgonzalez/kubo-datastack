@@ -5,7 +5,7 @@ compatibility: Requires spec-kit project structure with .specify/ directory
 metadata:
   author: github-spec-kit
   source: speckit-implement:commands/speckit.speckit-implement.before.md
-  version: 0.1.0
+  version: 0.3.0
 ---
 
 # Pre-Implement: Generate Integration Tests From Spec

@@ -169,10 +169,11 @@ hooks:
   - extension: speckit-implement
     command: speckit.speckit-implement.after
     enabled: true
-    optional: true
+    optional: false
     priority: 10
-    prompt: Run after_implement hook?
-    description: After /speckit.implement hook
+    prompt: Run kubo-quality-gate (tests & mutation audit) and agy-parallel-review
+      (multi-persona code review)?
+    description: Run kubo-quality-gate and agy-parallel-review after /speckit.implement
     condition: null
   after_checklist:
   - extension: git

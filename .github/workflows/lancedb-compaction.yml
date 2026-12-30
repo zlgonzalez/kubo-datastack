@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: lancedb-compaction
+  cancel-in-progress: false
+
 jobs:
   compact-lancedb:
     name: Compact kubo-lancedb on Cloudflare R2
@@ -22,10 +26,49 @@ jobs:
     environment: production-lancedb
 
     steps:
+      - name: Check Cloudflare R2 Configuration
+        id: check_config
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ALLOW_UNCONFIGURED_SCHEDULE_SKIP: ${{ vars.ALLOW_UNCONFIGURED_SCHEDULE_SKIP }}
+          HAS_R2_S3_ENDPOINT: ${{ secrets.R2_S3_ENDPOINT != '' }}
+          HAS_LANCEDB_R2_ACCESS_KEY_ID: ${{ secrets.LANCEDB_R2_ACCESS_KEY_ID != '' }}
+          HAS_LANCEDB_R2_SECRET_ACCESS_KEY: ${{ secrets.LANCEDB_R2_SECRET_ACCESS_KEY != '' }}
+        run: |
+          set -euo pipefail
+          REQUIRED_SECRETS=(
+            R2_S3_ENDPOINT
+            LANCEDB_R2_ACCESS_KEY_ID
+            LANCEDB_R2_SECRET_ACCESS_KEY
+          )
+          MISSING=()
+          for secret_name in "${REQUIRED_SECRETS[@]}"; do
+            flag_var="HAS_${secret_name}"
+            [ "${!flag_var:-false}" = "true" ] || MISSING+=("${secret_name}")
+          done
+
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "configured=false" >> "${GITHUB_OUTPUT}"
+          if [ "${#MISSING[@]}" -eq "${#REQUIRED_SECRETS[@]}" ] \
+            && [ "${EVENT_NAME:-}" = "schedule" ] \
+            && [ "${ALLOW_UNCONFIGURED_SCHEDULE_SKIP:-false}" = "true" ]; then
+            echo "::notice::Skipping scheduled LanceDB compaction: Cloudflare R2 secrets (${MISSING[*]}) are not configured in the 'production-lancedb' GitHub Environment (ALLOW_UNCONFIGURED_SCHEDULE_SKIP=true)."
+            exit 0
+          fi
+
+          echo "::error::Missing required Cloudflare R2 secret(s) in the 'production-lancedb' GitHub Environment: ${MISSING[*]}"
+          exit 2
+
       - name: Checkout repository
+        if: steps.check_config.outputs.configured == 'true'
         uses: actions/checkout@v4
 
       - name: Set up Python 3.12
+        if: steps.check_config.outputs.configured == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -33,9 +76,11 @@ jobs:
           cache-dependency-path: "docker/compactor/requirements.txt"
 
       - name: Install Pinned Python Dependencies
+        if: steps.check_config.outputs.configured == 'true'
         run: pip install --no-cache-dir -r docker/compactor/requirements.txt
 
       - name: Run One-Shot LanceDB Compaction
+        if: steps.check_config.outputs.configured == 'true'
         env:
           KUBO_ENV: prod
           S3_ENDPOINT: ${{ secrets.R2_S3_ENDPOINT }}

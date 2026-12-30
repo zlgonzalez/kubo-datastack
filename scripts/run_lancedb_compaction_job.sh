@@ -13,9 +13,9 @@ fail_config() {
     exit 2
 }
 
-: "${S3_ENDPOINT:?S3_ENDPOINT is required}"
-: "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
-: "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+for req_var in S3_ENDPOINT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+    [[ "${!req_var:-}" =~ [^[:space:]] ]] || fail_config "${req_var} is required"
+done
 
 LANCEDB_BUCKET="${LANCEDB_BUCKET:-kubo-lancedb}"
 LANCEDB_URI="${LANCEDB_URI:-}"
@@ -42,7 +42,7 @@ fi
 
 case "${S3_ENDPOINT}" in
     https://*) ;;
-    *) fail_config "Production S3_ENDPOINT must use https:// (got '${S3_ENDPOINT}')" ;;
+    *) fail_config "Production S3_ENDPOINT must use https://" ;;
 esac
 
 if [ -z "${EFFECTIVE_BUCKET}" ] || [ "${EFFECTIVE_BUCKET}" = "${BACKUP_R2_BUCKET}" ] || { [ -n "${S3_BUCKET}" ] && [ "${EFFECTIVE_BUCKET}" = "${S3_BUCKET}" ]; }; then
