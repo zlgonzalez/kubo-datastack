@@ -1,0 +1,141 @@
+name: Publish GHCR Production Images
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  verify-and-publish:
+    name: Security Lint, Trivy Scan & Publish GHCR (linux/amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout kubo-datastack
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run static security invariants & unit tests
+        run: make lint-security
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute short SHA tag
+        id: sha
+        run: echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build Postgres 16 + Apache AGE image for Trivy scan
+        uses: docker/build-push-action@v5
+        with:
+          context: ./docker/postgres
+          file: ./docker/postgres/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: kubo-datastack-postgres:scan
+          cache-from: type=gha
+
+      - name: Build Backup image for Trivy scan
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/backup/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: kubo-datastack-backup:scan
+          cache-from: type=gha
+
+      - name: Build LanceDB Compactor image for Trivy scan
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/compactor/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: kubo-datastack-compactor:scan
+          cache-from: type=gha
+
+      - name: Trivy scan (postgres)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: 'kubo-datastack-postgres:scan'
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: 'HIGH,CRITICAL'
+
+      - name: Trivy scan (backup)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: 'kubo-datastack-backup:scan'
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: 'HIGH,CRITICAL'
+
+      - name: Trivy scan (compactor)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: 'kubo-datastack-compactor:scan'
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: 'HIGH,CRITICAL'
+
+      - name: Push Postgres 16 + Apache AGE image to GHCR
+        uses: docker/build-push-action@v5
+        with:
+          context: ./docker/postgres
+          file: ./docker/postgres/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/zlgonzalez/kubo-datastack-postgres:sha-${{ steps.sha.outputs.short }}
+            ghcr.io/zlgonzalez/kubo-datastack-postgres:16-age
+          cache-from: type=gha,scope=postgres
+          cache-to: type=gha,mode=max,scope=postgres
+
+      - name: Push Backup image to GHCR
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/backup/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/zlgonzalez/kubo-datastack-backup:sha-${{ steps.sha.outputs.short }}
+            ghcr.io/zlgonzalez/kubo-datastack-backup:prod
+          cache-from: type=gha,scope=backup
+          cache-to: type=gha,mode=max,scope=backup
+
+      - name: Push LanceDB Compactor image to GHCR
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/compactor/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/zlgonzalez/kubo-datastack-compactor:sha-${{ steps.sha.outputs.short }}
+            ghcr.io/zlgonzalez/kubo-datastack-compactor:prod
+          cache-from: type=gha,scope=compactor
+          cache-to: type=gha,mode=max,scope=compactor
