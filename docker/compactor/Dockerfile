@@ -1,10 +1,10 @@
-FROM python:3.12.9-slim-bookworm
+FROM python:3.12-slim-bookworm
 
 ARG TARGETARCH=amd64
 ARG SUPERCRONIC_VERSION=v0.2.33
 
 # Install psql client, curl, bash, ca-certificates, and tzdata (no root cron daemon)
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
     curl \

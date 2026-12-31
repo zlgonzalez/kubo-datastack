@@ -1,6 +1,7 @@
-FROM alpine:3.20.6
+FROM alpine:3.21
 
-RUN apk add --no-cache \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache \
         age \
         aws-cli \
         bash \
