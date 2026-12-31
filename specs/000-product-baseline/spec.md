@@ -284,3 +284,12 @@
   - **Given** all custom container images, compose files, Dockerfiles, and Python dependency manifests in `kubo-datastack`,
   - **When** images are built and the CI security and lint pipeline runs on a pull request,
   - **Then** every custom container runs as a non-root UID, zero `:latest` image tags exist, all Python dependencies are pinned to exact versions, and all lint, secret-scanning, compose validation, and security guardrail gates execute and block merge on any failure.
+
+---
+
+## Domain 11: Unified Production Schema Bootstrap & Private GHCR Publishing
+
+### Functional Requirements
+
+- **FR-063 (Pre-Created Domain Schemas & `agents.sessions` Least-Privilege Bootstrap)**: `docker/postgres/init-prod-roles.sh` MUST idempotently pre-create all 13 `elderly-microservices` domain schemas (`auth`, `institution`, `patient`, `association`, `assessment`, `activity`, `nutrition`, `mood`, `memory`, `media`, `audit`, `telemetry`, `notification`) and `agents.sessions` owned by `migrator`, granting DML-only privileges and default privileges to `api_app` (on domain schemas) and `agents_app` (on `agents`) while revoking cross-service and `PUBLIC` access.
+- **FR-064 (Private GHCR Publishing, Log Rotation & TCP Readiness Probe)**: `.github/workflows/publish-ghcr.yml` MUST publish private `linux/amd64` GHCR images (`kubo-datastack-postgres:16-age`, `kubo-datastack-backup:prod`, `kubo-datastack-compactor:prod` + `sha-<short>`) gated by `make lint-security` and Trivy; `docker-compose.prod.yml` MUST default to those configurable GHCR refs, enforce `json-file` log rotation (`10m` × 3), and probe `pg_isready -h 127.0.0.1` to prevent Unix-socket startup races.

@@ -84,9 +84,54 @@ $$;
 -- Revoke ALL (both USAGE and CREATE) on public from PUBLIC so agents_app cannot inherit USAGE
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 
--- Dedicated schema for kubo-agents operational state (isolated from elderly-microservices public schema)
+-- Dedicated schema for kubo-agents operational state (isolated from elderly-microservices schemas)
 CREATE SCHEMA IF NOT EXISTS agents AUTHORIZATION migrator;
 REVOKE ALL ON SCHEMA agents FROM PUBLIC;
+
+-- Pre-create agents.sessions owned by migrator so DML-only agents_app needs no DDL privileges
+CREATE TABLE IF NOT EXISTS agents.sessions (
+    session_id      TEXT PRIMARY KEY,
+    tenant_id       TEXT NOT NULL,
+    patient_id      TEXT NOT NULL,
+    profile_json    JSONB NOT NULL,
+    model           TEXT,
+    regimen_json    JSONB,
+    scorecard_json  JSONB,
+    history_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE agents.sessions OWNER TO migrator;
+CREATE INDEX IF NOT EXISTS idx_agents_sessions_tenant_patient
+    ON agents.sessions (tenant_id, patient_id);
+
+-- Pre-create all 13 elderly-microservices domain schemas owned by migrator so migrator
+-- can apply all table/index DDL without needing CREATE ON DATABASE, and api_app gets DML-only access.
+DO $$
+DECLARE
+    s text;
+    domain_schemas text[] := ARRAY[
+        'auth', 'institution', 'patient', 'association', 'assessment',
+        'activity', 'nutrition', 'mood', 'memory', 'media',
+        'audit', 'telemetry', 'notification'
+    ];
+BEGIN
+    FOREACH s IN ARRAY domain_schemas LOOP
+        EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I AUTHORIZATION migrator', s);
+        EXECUTE format('REVOKE ALL ON SCHEMA %I FROM PUBLIC', s);
+        EXECUTE format('REVOKE ALL ON SCHEMA %I FROM agents_app', s);
+        EXECUTE format('GRANT ALL PRIVILEGES ON SCHEMA %I TO migrator', s);
+        EXECUTE format('GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA %I TO migrator', s);
+        EXECUTE format('GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA %I TO migrator', s);
+        EXECUTE format('GRANT USAGE ON SCHEMA %I TO api_app', s);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO api_app', s);
+        EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO api_app', s);
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE migrator IN SCHEMA %I GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO api_app', s);
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE migrator IN SCHEMA %I GRANT USAGE, SELECT ON SEQUENCES TO api_app', s);
+        EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM api_app', s);
+    END LOOP;
+END
+$$;
 
 -- 1. migrator: schema DDL owner for public + agents schemas (no CREATEDB / no CREATE ON DATABASE)
 GRANT USAGE, CREATE ON SCHEMA public TO migrator;

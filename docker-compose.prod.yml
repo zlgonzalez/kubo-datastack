@@ -10,12 +10,18 @@
 #   `profiles: ["ops"]` with `restart: "no"` -> 0 MB idle VPS memory overhead.
 # ==============================================================================
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     build:
       context: ./docker/postgres
       dockerfile: Dockerfile
-    image: datastack-postgres-age:16
+    image: ${KUBO_POSTGRES_IMAGE:-ghcr.io/zlgonzalez/kubo-datastack-postgres:16-age}
     container_name: datastack-postgres-prod
     restart: unless-stopped
     command: postgres -c config_file=/etc/postgresql/postgresql.prod.conf
@@ -40,7 +46,7 @@ services:
     networks:
       - kubo_internal
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:?POSTGRES_USER is required} -d ${POSTGRES_DB:?POSTGRES_DB is required}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:?POSTGRES_USER is required} -d ${POSTGRES_DB:?POSTGRES_DB is required}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -48,6 +54,7 @@ services:
       resources:
         limits:
           memory: 512M
+    logging: *default-logging
 
   # One-shot encrypted nightly PostgreSQL backup job -> Cloudflare R2 (kubo-backups)
   # Invoke via host cron/systemd timer:
@@ -57,7 +64,7 @@ services:
     build:
       context: .
       dockerfile: docker/backup/Dockerfile
-    image: datastack-backup:1.0.0
+    image: ${KUBO_BACKUP_IMAGE:-ghcr.io/zlgonzalez/kubo-datastack-backup:prod}
     restart: "no"
     depends_on:
       postgres:
@@ -87,6 +94,7 @@ services:
       resources:
         limits:
           memory: 256M
+    logging: *default-logging
 
   # One-shot daily LanceDB compaction job -> Cloudflare R2 (kubo-lancedb)
   # Invoke via host cron/systemd timer (or GitHub Actions workflow):
@@ -96,7 +104,7 @@ services:
     build:
       context: .
       dockerfile: docker/compactor/Dockerfile
-    image: datastack-compactor:1.0.0
+    image: ${KUBO_COMPACTOR_IMAGE:-ghcr.io/zlgonzalez/kubo-datastack-compactor:prod}
     restart: "no"
     environment:
       KUBO_ENV: prod
@@ -119,6 +127,7 @@ services:
       resources:
         limits:
           memory: 512M
+    logging: *default-logging
 
 networks:
   kubo_internal:
