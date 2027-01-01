@@ -110,6 +110,7 @@ echo "✓ wal_level=replica, max_replication_slots=0, ssl=on, and plaintext reje
 
 echo "=== [5/5] Verifying least-privilege role boundaries over TLS ==="
 docker exec -e PGPASSWORD=TestMigrator123! "${CID}" psql "host=127.0.0.1 port=5432 dbname=oltp user=migrator sslmode=require" -v ON_ERROR_STOP=1 -c "
+    CREATE SCHEMA IF NOT EXISTS auth;
     CREATE TABLE public.smoke_items (id SERIAL PRIMARY KEY, label TEXT);
     CREATE TABLE agents.agent_runs (id SERIAL PRIMARY KEY, status TEXT);
 "

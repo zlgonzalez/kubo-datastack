@@ -74,8 +74,9 @@ BEGIN
     END IF;
 
     -- Tighten database & PUBLIC schema defaults dynamically on target_db
+    -- migrator needs CREATE ON DATABASE so PostgreSQL 16 permits idempotent CREATE SCHEMA IF NOT EXISTS
     EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', target_db);
-    EXECUTE format('GRANT CONNECT ON DATABASE %I TO migrator', target_db);
+    EXECUTE format('GRANT CONNECT, CREATE ON DATABASE %I TO migrator', target_db);
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO api_app', target_db);
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO agents_app', target_db);
 END
@@ -106,7 +107,7 @@ CREATE INDEX IF NOT EXISTS idx_agents_sessions_tenant_patient
     ON agents.sessions (tenant_id, patient_id);
 
 -- Pre-create all 13 elderly-microservices domain schemas owned by migrator so migrator
--- can apply all table/index DDL without needing CREATE ON DATABASE, and api_app gets DML-only access.
+-- owns all schema/table/index DDL and api_app gets DML-only default privileges immediately.
 DO $$
 DECLARE
     s text;

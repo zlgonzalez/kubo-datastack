@@ -49,6 +49,9 @@ class TestDay1ProductionProfile(unittest.TestCase):
         for role in ("migrator", "api_app", "agents_app"):
             self.assertIn(role, roles_sh)
         self.assertIn("REVOKE ALL ON SCHEMA public FROM PUBLIC;", roles_sh)
+        self.assertIn("GRANT CONNECT, CREATE ON DATABASE %I TO migrator", roles_sh)
+        self.assertIn("GRANT CONNECT ON DATABASE %I TO api_app", roles_sh)
+        self.assertIn("GRANT CONNECT ON DATABASE %I TO agents_app", roles_sh)
         self.assertNotIn("ON DATABASE oltp", roles_sh)
         ce_sql = (REPO_ROOT / "docker/postgres/init-context-engine.sql").read_text(encoding="utf-8")
         self.assertNotIn("PASSWORD 'context_engine_rw'", ce_sql)
