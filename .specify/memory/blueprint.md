@@ -44,7 +44,7 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## docker
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `docker/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=docker sha=9649aa5dfb5eca40195ae9eb9413bf4045d53085 -->
+<!-- blueprint:code path=docker sha=1aa0b52072cd62ffbb0ce71179d28b89989c2743 -->
 
 Hardened, version-pinned, non-root custom container images and initialization hooks for PostgreSQL 16 + Apache AGE, encrypted R2 backups, scheduled Iceberg/LanceDB compaction, MinIO bucket bootstrapping, and Lakekeeper/Context Engine database provisioning. At a glance:
 
