@@ -139,3 +139,51 @@ jobs:
             ghcr.io/zlgonzalez/kubo-datastack-compactor:prod
           cache-from: type=gha,scope=compactor
           cache-to: type=gha,mode=max,scope=compactor
+
+      - name: Prune untagged GHCR manifests (postgres)
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: kubo-datastack-postgres
+          package-type: container
+          delete-only-untagged-versions: true
+          min-versions-to-keep: 0
+
+      - name: Prune old tagged GHCR versions (postgres — keep 16-age + 2 newest)
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: kubo-datastack-postgres
+          package-type: container
+          min-versions-to-keep: 2
+          ignore-versions: '^16-age$'
+
+      - name: Prune untagged GHCR manifests (backup)
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: kubo-datastack-backup
+          package-type: container
+          delete-only-untagged-versions: true
+          min-versions-to-keep: 0
+
+      - name: Prune old tagged GHCR versions (backup — keep prod + 2 newest)
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: kubo-datastack-backup
+          package-type: container
+          min-versions-to-keep: 2
+          ignore-versions: '^prod$'
+
+      - name: Prune untagged GHCR manifests (compactor)
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: kubo-datastack-compactor
+          package-type: container
+          delete-only-untagged-versions: true
+          min-versions-to-keep: 0
+
+      - name: Prune old tagged GHCR versions (compactor — keep prod + 2 newest)
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: kubo-datastack-compactor
+          package-type: container
+          min-versions-to-keep: 2
+          ignore-versions: '^prod$'
