@@ -7,6 +7,12 @@
 # ==============================================================================
 set -euo pipefail
 
+ENABLE_CONTEXT_ENGINE="${ENABLE_CONTEXT_ENGINE:-true}"
+if [ "${ENABLE_CONTEXT_ENGINE}" != "true" ]; then
+    echo "Skipping Context Engine init (ENABLE_CONTEXT_ENGINE=${ENABLE_CONTEXT_ENGINE})."
+    exit 0
+fi
+
 : "${CONTEXT_ENGINE_RW_PASSWORD:?CONTEXT_ENGINE_RW_PASSWORD must be set and non-empty}"
 : "${CONTEXT_ENGINE_RO_PASSWORD:?CONTEXT_ENGINE_RO_PASSWORD must be set and non-empty}"
 

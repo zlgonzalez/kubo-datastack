@@ -4,7 +4,7 @@
 # ==============================================================================
 # Verifies (against an ephemeral test project + self-signed test TLS cert):
 #   1. Missing required secrets fail fast at `docker compose config`.
-#   2. Only `postgres` starts (<=512 MB limit, 0 host ports published).
+#   2. Only `postgres` starts (<=384 MiB limit, 0 host ports published).
 #   3. `wal_level = replica`, `max_replication_slots = 0`, `ssl = on`.
 #   4. Plaintext (`sslmode=disable`) TCP connection is REJECTED.
 #   5. TLS (`sslmode=require`) connections succeed for `migrator`, `api_app`,
@@ -83,8 +83,8 @@ CID="$(docker compose -p "${PROJECT_NAME}" --env-file "${TMP_DIR}/.env.test" \
     -f "${ROOT_DIR}/docker-compose.prod.yml" ps -q postgres)"
 
 MEM_LIMIT="$(docker inspect "${CID}" --format '{{.HostConfig.Memory}}')"
-if [ "${MEM_LIMIT}" -gt 536870912 ] || [ "${MEM_LIMIT}" -le 0 ]; then
-    echo "FAIL: Memory limit (${MEM_LIMIT}) must be > 0 and <= 512 MiB" >&2
+if [ "${MEM_LIMIT}" -gt 402653184 ] || [ "${MEM_LIMIT}" -le 0 ]; then
+    echo "FAIL: Memory limit (${MEM_LIMIT}) must be > 0 and <= 384 MiB" >&2
     exit 1
 fi
 PORTS="$(docker port "${CID}")"

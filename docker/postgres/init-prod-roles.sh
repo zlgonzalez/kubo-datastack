@@ -105,6 +105,8 @@ CREATE TABLE IF NOT EXISTS agents.sessions (
 ALTER TABLE agents.sessions OWNER TO migrator;
 CREATE INDEX IF NOT EXISTS idx_agents_sessions_tenant_patient
     ON agents.sessions (tenant_id, patient_id);
+CREATE INDEX IF NOT EXISTS idx_agents_sessions_tenant_updated
+    ON agents.sessions (tenant_id, updated_at DESC);
 
 -- Pre-create all 13 elderly-microservices domain schemas owned by migrator so migrator
 -- owns all schema/table/index DDL and api_app gets DML-only default privileges immediately.
