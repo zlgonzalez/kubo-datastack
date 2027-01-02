@@ -1,13 +1,16 @@
 # ==============================================================================
-# Day-1 Cost-Optimized Production Profile (Single 4 GB Shared VPS - Option B)
+# Day-1 Cost-Optimized Production Profile (Single 2 GB RAM Shared VPS)
 # ==============================================================================
-# - Runs ONLY PostgreSQL 16 + Apache AGE as an always-on service (<=512 MB RAM)
+# - Runs ONLY PostgreSQL 16 + Apache AGE as an always-on service (384M cap;
+#   combined with elderly-microservices 1,152M => 1,536M always-on budget)
 # - Defers RisingWave, Lakekeeper, and Iceberg analytics to Phase 2
 # - Zero host port bindings: PostgreSQL is reachable ONLY on `kubo_internal`
 # - Enforces TLS (hostssl) + scram-sha-256 + least-privilege service roles
 # - Disables logical replication (wal_level=replica, max_replication_slots=0)
-# - One-shot maintenance jobs (`backup`, `lancedb-compactor`) live under
-#   `profiles: ["ops"]` with `restart: "no"` -> 0 MB idle VPS memory overhead.
+# - One-shot maintenance jobs (`backup` 192M, `lancedb-compactor` 384M) live
+#   under `profiles: ["ops"]` with `restart: "no"` -> 0 MB idle VPS memory.
+# - IMPORTANT (2 GB VPS): Stagger `backup` and `lancedb-compactor` cron jobs so
+#   they NEVER overlap, and configure 1-2 GB host swap (`vm.swappiness=10`).
 # ==============================================================================
 
 x-logging: &default-logging
@@ -33,8 +36,9 @@ services:
       POSTGRES_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:?POSTGRES_MIGRATOR_PASSWORD is required}
       POSTGRES_API_APP_PASSWORD: ${POSTGRES_API_APP_PASSWORD:?POSTGRES_API_APP_PASSWORD is required}
       POSTGRES_AGENTS_APP_PASSWORD: ${POSTGRES_AGENTS_APP_PASSWORD:?POSTGRES_AGENTS_APP_PASSWORD is required}
-      CONTEXT_ENGINE_RW_PASSWORD: ${CONTEXT_ENGINE_RW_PASSWORD:?CONTEXT_ENGINE_RW_PASSWORD is required}
-      CONTEXT_ENGINE_RO_PASSWORD: ${CONTEXT_ENGINE_RO_PASSWORD:?CONTEXT_ENGINE_RO_PASSWORD is required}
+      ENABLE_CONTEXT_ENGINE: ${ENABLE_CONTEXT_ENGINE:-false}
+      CONTEXT_ENGINE_RW_PASSWORD: ${CONTEXT_ENGINE_RW_PASSWORD:-}
+      CONTEXT_ENGINE_RO_PASSWORD: ${CONTEXT_ENGINE_RO_PASSWORD:-}
     volumes:
       - ./config/postgres/postgresql.prod.conf:/etc/postgresql/postgresql.prod.conf:ro
       - ./config/postgres/pg_hba.prod.conf:/etc/postgresql/pg_hba.prod.conf:ro
@@ -50,10 +54,20 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - FOWNER
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: 384M
     logging: *default-logging
 
   # One-shot encrypted nightly PostgreSQL backup job -> Cloudflare R2 (kubo-backups)
@@ -74,7 +88,8 @@ services:
       POSTGRES_PORT: 5432
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
-      BACKUP_DATABASES: ${BACKUP_DATABASES:-oltp,context_engine}
+      # Default backs up oltp only; add ,context_engine when ENABLE_CONTEXT_ENGINE=true
+      BACKUP_DATABASES: ${BACKUP_DATABASES:-oltp}
       BACKUP_R2_ENDPOINT: ${BACKUP_R2_ENDPOINT:?BACKUP_R2_ENDPOINT is required}
       BACKUP_R2_BUCKET: ${BACKUP_R2_BUCKET:-kubo-backups}
       BACKUP_R2_ACCESS_KEY_ID: ${BACKUP_R2_ACCESS_KEY_ID:?BACKUP_R2_ACCESS_KEY_ID is required}
@@ -90,10 +105,14 @@ services:
     networks:
       - kubo_internal
     entrypoint: ["/scripts/backup_postgres.sh"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: 192M
     logging: *default-logging
 
   # One-shot daily LanceDB compaction job -> Cloudflare R2 (kubo-lancedb)
@@ -123,10 +142,14 @@ services:
     networks:
       - kubo_internal
     entrypoint: ["/scripts/run_lancedb_compaction_job.sh"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: 384M
     logging: *default-logging
 
 networks:

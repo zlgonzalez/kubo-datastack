@@ -57,7 +57,7 @@ down-cloud: ## Stop cloud data stack
 	docker compose --env-file $(ENV_CLOUD) -f docker-compose.cloud.yml down
 
 .PHONY: up-prod
-up-prod: ## Start Day-1 minimal production profile (<=512MB Postgres, internal network, TLS)
+up-prod: ## Start Day-1 minimal production profile (384M Postgres, internal network, TLS)
 	@echo "Starting Day-1 minimal production profile..."
 	docker compose --env-file $(ENV_PROD) -f docker-compose.prod.yml up -d
 	@docker compose --env-file $(ENV_PROD) -f docker-compose.prod.yml ps

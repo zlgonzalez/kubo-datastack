@@ -18,7 +18,7 @@
 
 ## Table of Contents
 
-- `config` — Static runtime configuration for Day-1 production PostgreSQL (4 GB VPS, TLS, `wal_level = replica`), local/Phase-2 PostgreSQL CDC & RisingWave tuning, and the explicit Phase-2 non-PHI CDC table allowlist; **distilled** → `specs/000-product-baseline`
+- `config` — Static runtime configuration for Day-1 production PostgreSQL (2 GB VPS, TLS, `wal_level = replica`), local/Phase-2 PostgreSQL CDC & RisingWave tuning, and the explicit Phase-2 non-PHI CDC table allowlist; **distilled** → `specs/000-product-baseline`
 - `docker` — Hardened, pinned, non-root custom container images and initialization hooks for PostgreSQL 16 + Apache AGE (with least-privilege prod & parameterized Context Engine roles), encrypted R2 backup/restore, scheduled Iceberg/LanceDB compaction, MinIO bucket bootstrapping, and Lakekeeper catalog DB provisioning; **distilled** → `specs/000-product-baseline`
 - `examples` — Sample e-commerce OLTP schema and transactional mutation workload used to demonstrate and test end-to-end CDC ingestion and Iceberg synchronization; **distilled** → `specs/000-product-baseline`
 - `scripts` — Operational CLI, orchestration, encrypted R2 backup/restore, one-shot/scheduled compaction, role synchronization, static security invariant checks, health-check, and verification scripts managing Day-1 production, managed LanceDB, and the Phase-2 CDC-to-Iceberg pipeline; **distilled** → `specs/000-product-baseline`
@@ -30,11 +30,11 @@
 ## config
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `config/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=config sha=f686b79c91cd3898470abc6614e7a231cb4ced0f -->
+<!-- blueprint:code path=config sha=92df28c3b09d0b87df26718a0cea750b66c67849 -->
 
-Static runtime configuration for Day-1 production PostgreSQL (4 GB VPS), local/Phase-2 PostgreSQL CDC and RisingWave streaming engine tuning, and the Phase-2 non-PHI CDC allowlist. At a glance:
+Static runtime configuration for Day-1 production PostgreSQL (2 GB VPS), local/Phase-2 PostgreSQL CDC and RisingWave streaming engine tuning, and the Phase-2 non-PHI CDC allowlist. At a glance:
 
-- **Day-1 production PostgreSQL tuning & TLS auth** — `config/postgres/postgresql.prod.conf` disables logical replication (`wal_level = replica`), enables mandatory TLS (`ssl = on`), and bounds memory for a 4 GB shared VPS (`shared_buffers = 128MB`, `max_connections = 50`, <=512 MB container limit); `config/postgres/pg_hba.prod.conf` enforces `hostssl` + `scram-sha-256` and rejects `hostnossl`.
+- **Day-1 production PostgreSQL tuning & TLS auth** — `config/postgres/postgresql.prod.conf` disables logical replication (`wal_level = replica`), enables mandatory TLS (`ssl = on`, `TLSv1.2+`), sets safety timeouts (`statement_timeout = '30s'`, `lock_timeout = '5s'`, `idle_in_transaction_session_timeout = '60s'`), and bounds memory for a 2 GB shared VPS (`shared_buffers = 96MB`, `max_connections = 35`, `temp_buffers = 4MB`, `384M` container limit); `config/postgres/pg_hba.prod.conf` enforces `hostssl` + `scram-sha-256` and rejects `hostnossl`.
 - **Phase-2 non-PHI CDC allowlist** — `config/cdc_allowlist.example.txt` defines the explicit schema-qualified non-PHI table allowlist replacing `--schema all` auto-ingestion.
 - **Local / Phase-2 PostgreSQL CDC & RisingWave tuning** — `config/postgres/postgresql.conf` configures logical WAL replication (`wal_level = logical`, 10 replication slots/senders) and MicroVM memory limits; RisingWave config sets streaming checkpoint cadence (`checkpoint_interval_ms = 10000`, `min_checkpoint_interval_ms = 1000`), shared storage buffers, and barrier reads for batch queries.
 
@@ -44,11 +44,11 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## docker
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `docker/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=docker sha=07433ac37016b9c85396c501448328c7d9ac894a -->
+<!-- blueprint:code path=docker sha=9649aa5dfb5eca40195ae9eb9413bf4045d53085 -->
 
 Hardened, version-pinned, non-root custom container images and initialization hooks for PostgreSQL 16 + Apache AGE, encrypted R2 backups, scheduled Iceberg/LanceDB compaction, MinIO bucket bootstrapping, and Lakekeeper/Context Engine database provisioning. At a glance:
 
-- **PostgreSQL 16 + Apache AGE image & least-privilege init** — Builds pinned PG16 with Apache AGE (`docker/postgres/Dockerfile`, runs as non-root `postgres`), idempotently provisions Day-1 least-privilege service roles (`migrator`, `api_app`, `agents_app`) via `init-prod-roles.sh`, and provisions `context_engine`, `context_engine_rw`/`context_engine_ro`, and `context_graph` via env-parameterized `init-context-engine.sh` + `init-context-engine.sql` (zero hardcoded SQL passwords).
+- **PostgreSQL 16 + Apache AGE image & least-privilege init** — Builds pinned PG16 with Apache AGE (`docker/postgres/Dockerfile`, runs as non-root `postgres`), idempotently provisions Day-1 least-privilege service roles (`migrator`, `api_app`, `agents_app`), 13 domain schemas, and `agents.sessions` indexes (`idx_agents_sessions_tenant_patient`, `idx_agents_sessions_tenant_updated`) via `init-prod-roles.sh`, and conditionally provisions `context_engine`, `context_engine_rw`/`context_engine_ro`, and `context_graph` via `ENABLE_CONTEXT_ENGINE`-gated, env-parameterized `init-context-engine.sh` + `init-context-engine.sql` (default `false` in prod, `true` in dev; zero hardcoded SQL passwords).
 - **Encrypted R2 backup & restore image** — `docker/backup/Dockerfile` builds a pinned, non-root image with `pg_dump`, `age`/`gpg`, and AWS CLI v2 for one-shot nightly encrypted PostgreSQL backups to Cloudflare R2 (`kubo-backups`) and restore verification.
 - **Hardened compactor image** — `docker/compactor/Dockerfile` builds a pinned `python:3.12.9-slim-bookworm` non-root image with exact pinned `requirements.txt` (`pyiceberg`, `pyarrow`, `duckdb`, `lancedb`, `boto3`), `psql`, and `supercronic` (replacing root `cron`), safely writing shell-escaped runtime env vars to `0600` `/etc/compactor.env` (preserving cloud IAM/STS) and supporting both scheduled Phase-2 compaction and Day-1 one-shot R2 LanceDB compaction.
 - **MinIO bucket bootstrap** — Pinned `alpine:3.20.6` non-root container (`docker/minio-init/Dockerfile`) that polls MinIO liveness (bounded retries), enforces `LANCEDB_BUCKET != S3_BUCKET`, and idempotently creates both `s3://${S3_BUCKET}` and `s3://${LANCEDB_BUCKET}`.
@@ -74,7 +74,7 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## scripts
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `scripts/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=scripts sha=508997c9092337399b51fef3ce394bad9a9e9d2f -->
+<!-- blueprint:code path=scripts sha=4c42786bd91d6e325db5884d821364678f20bb28 -->
 
 Operational CLI, orchestration, encrypted R2 backup/restore, compaction, role synchronization, static security invariant checks, health-check, and verification scripts managing Day-1 production, managed LanceDB, Apache AGE Context Engine checks (`check_context_engine.sh`), and the Phase-2 CDC-to-Iceberg pipeline. At a glance:
 
@@ -104,7 +104,7 @@ For behavioral requirements and acceptance scenarios, see `specs/000-product-bas
 ## tests
 <!-- blueprint:section state=distilled owner=specs/000-product-baseline -->
 > **Distilled — owned by `specs/000-product-baseline` (implemented at `tests/`).** The full behavioral detail lives in that canonical baseline spec, which is the source of truth. This section is a summary + index.
-<!-- blueprint:code path=tests sha=fd5ab591e271a3e6b51b09893448145928cccf8a -->
+<!-- blueprint:code path=tests sha=863d848f229385bfb0623e01853160879e680df3 -->
 
 Python unit and security contract test suites executed locally and by `.github/workflows/security-lint.yml`. At a glance:
 

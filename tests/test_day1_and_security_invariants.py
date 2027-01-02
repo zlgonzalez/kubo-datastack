@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestDay1ProductionProfile(unittest.TestCase):
-    """US1 (FR-001..FR-006): Minimal hardened Day-1 PostgreSQL 16 profile for 4 GB VPS."""
+    """US1 (FR-001..FR-006): Minimal hardened Day-1 PostgreSQL 16 profile for 2 GB VPS."""
 
     def test_day1_compose_and_env_exist(self) -> None:
         self.assertTrue((REPO_ROOT / "docker-compose.prod.yml").is_file())
@@ -24,9 +24,14 @@ class TestDay1ProductionProfile(unittest.TestCase):
         pg_conf = (REPO_ROOT / "config/postgres/postgresql.prod.conf").read_text(encoding="utf-8")
         self.assertRegex(pg_conf, r"(?m)^\s*wal_level\s*=\s*replica\b")
         self.assertRegex(pg_conf, r"(?m)^\s*max_replication_slots\s*=\s*0\b")
-        self.assertRegex(pg_conf, r"(?m)^\s*shared_buffers\s*=\s*128MB\b")
-        self.assertRegex(pg_conf, r"(?m)^\s*max_connections\s*=\s*50\b")
+        self.assertRegex(pg_conf, r"(?m)^\s*shared_buffers\s*=\s*96MB\b")
+        self.assertRegex(pg_conf, r"(?m)^\s*max_connections\s*=\s*35\b")
+        self.assertRegex(pg_conf, r"(?m)^\s*temp_buffers\s*=\s*4MB\b")
+        self.assertRegex(pg_conf, r"(?m)^\s*statement_timeout\s*=\s*'30s'")
+        self.assertRegex(pg_conf, r"(?m)^\s*lock_timeout\s*=\s*'5s'")
+        self.assertRegex(pg_conf, r"(?m)^\s*idle_in_transaction_session_timeout\s*=\s*'60s'")
         self.assertRegex(pg_conf, r"(?m)^\s*ssl\s*=\s*on\b")
+        self.assertRegex(pg_conf, r"(?m)^\s*ssl_min_protocol_version\s*=\s*'TLSv1\.2'")
         self.assertRegex(pg_conf, r"(?m)^\s*password_encryption\s*=\s*scram-sha-256\b")
 
     def test_day1_pg_hba_enforces_hostssl_and_rejects_hostnossl(self) -> None:
@@ -41,7 +46,14 @@ class TestDay1ProductionProfile(unittest.TestCase):
         self.assertNotIn("lakekeeper", prod_yml.lower())
         self.assertNotIn("minio", prod_yml.lower())
         self.assertNotRegex(prod_yml, r"(?m)^\s*ports:\s*$")
-        self.assertRegex(prod_yml, r"memory:\s*(512|384)M\b")
+        # 2 GB VPS memory limits: postgres=384M, backup=192M, lancedb-compactor=384M
+        self.assertEqual(len(re.findall(r"memory:\s*384M\b", prod_yml)), 2)
+        self.assertEqual(len(re.findall(r"memory:\s*192M\b", prod_yml)), 1)
+        self.assertNotRegex(prod_yml, r"memory:\s*(512|256)M\b")
+        # Container hardening across all 3 prod services
+        self.assertEqual(prod_yml.count("no-new-privileges:true"), 3)
+        self.assertEqual(len(re.findall(r"(?m)^\s*cap_drop:\s*$", prod_yml)), 3)
+        self.assertIn("ENABLE_CONTEXT_ENGINE: ${ENABLE_CONTEXT_ENGINE:-false}", prod_yml)
         self.assertIn("kubo_internal", prod_yml)
 
     def test_least_privilege_roles_bootstrap_exists_without_hardcoded_passwords(self) -> None:
@@ -52,13 +64,16 @@ class TestDay1ProductionProfile(unittest.TestCase):
         self.assertIn("GRANT CONNECT, CREATE ON DATABASE %I TO migrator", roles_sh)
         self.assertIn("GRANT CONNECT ON DATABASE %I TO api_app", roles_sh)
         self.assertIn("GRANT CONNECT ON DATABASE %I TO agents_app", roles_sh)
+        self.assertIn("idx_agents_sessions_tenant_patient", roles_sh)
+        self.assertIn("idx_agents_sessions_tenant_updated", roles_sh)
         self.assertNotIn("ON DATABASE oltp", roles_sh)
         ce_sql = (REPO_ROOT / "docker/postgres/init-context-engine.sql").read_text(encoding="utf-8")
         self.assertNotIn("PASSWORD 'context_engine_rw'", ce_sql)
         self.assertNotIn("PASSWORD 'context_engine_ro'", ce_sql)
         self.assertIn("REVOKE ALL ON DATABASE context_engine FROM PUBLIC;", ce_sql)
         self.assertIn("REVOKE ALL ON SCHEMA public FROM PUBLIC;", ce_sql)
-        self.assertTrue((REPO_ROOT / "docker/postgres/init-context-engine.sh").is_file())
+        ce_sh = (REPO_ROOT / "docker/postgres/init-context-engine.sh").read_text(encoding="utf-8")
+        self.assertIn('ENABLE_CONTEXT_ENGINE="${ENABLE_CONTEXT_ENGINE:-true}"', ce_sh)
 
 
 class TestBackupsAndLanceDbJobs(unittest.TestCase):
