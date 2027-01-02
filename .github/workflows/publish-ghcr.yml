@@ -108,6 +108,8 @@ jobs:
           file: ./docker/postgres/Dockerfile
           platforms: linux/amd64
           push: true
+          provenance: false
+          sbom: false
           tags: |
             ghcr.io/zlgonzalez/kubo-datastack-postgres:sha-${{ steps.sha.outputs.short }}
             ghcr.io/zlgonzalez/kubo-datastack-postgres:16-age
@@ -121,6 +123,8 @@ jobs:
           file: ./docker/backup/Dockerfile
           platforms: linux/amd64
           push: true
+          provenance: false
+          sbom: false
           tags: |
             ghcr.io/zlgonzalez/kubo-datastack-backup:sha-${{ steps.sha.outputs.short }}
             ghcr.io/zlgonzalez/kubo-datastack-backup:prod
@@ -134,6 +138,8 @@ jobs:
           file: ./docker/compactor/Dockerfile
           platforms: linux/amd64
           push: true
+          provenance: false
+          sbom: false
           tags: |
             ghcr.io/zlgonzalez/kubo-datastack-compactor:sha-${{ steps.sha.outputs.short }}
             ghcr.io/zlgonzalez/kubo-datastack-compactor:prod
